@@ -1,0 +1,9 @@
+target/
+data/
+.git/
+.github/
+docs/
+tools/
+.DS_Store
+.env
+README.md

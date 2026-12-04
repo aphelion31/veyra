@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Veyra — Verify everything behind an address</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<style>
+  :root {
+    --bg: #fdfbf7;
+    --panel: #ffffff;
+    --panel-2: #f6f2eb;
+    --line: #e5ddd0;
+    --text: #161210;
+    --muted: #6b6258;
+    --accent: #4a3b8f;
+    --accent-soft: rgba(74, 59, 143, 0.10);
+    --accent-line: rgba(74, 59, 143, 0.35);
+    --accent-fg: #fdfbf7;
+    --ok: #15803d;
+    --ok-soft: rgba(21, 128, 61, 0.10);
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.10);
+    --bad: #b91c1c;
+    --bad-soft: rgba(185, 28, 28, 0.10);
+    --code-bg: #16141f;
+    --code-text: #e8e5f5;
+    --shadow: 0 1px 2px rgba(22, 18, 16, 0.05);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  html[data-theme="dark"] {
+    --bg: #0e0f14;
+    --panel: #151722;
+    --panel-2: #1c1f2e;
+    --line: #282c3f;
+    --text: #f5efe4;
+    --muted: #9b95a6;
+    --accent: #8f82f5;
+    --accent-soft: rgba(143, 130, 245, 0.14);
+    --accent-line: rgba(143, 130, 245, 0.42);
+    --accent-fg: #0e0f14;
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.12);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.12);
+    --bad: #f87171;
+    --bad-soft: rgba(248, 113, 113, 0.12);
+    --code-bg: #090a0f;
+    --code-text: #ddd8ee;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 22px 20px 44px; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand img { width: 42px; height: 42px; display: block; border-radius: 10px; }
+  h1 { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.15; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .hdr-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .meta-pill {
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font: 12px var(--mono);
+    color: var(--muted);
+  }
+  .view-tabs {
+    display: flex;
+    gap: 8px;
+    margin-top: 16px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  button, select, input, textarea {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  button, select { cursor: pointer; }
+  .tab-btn {
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+  }
+  .tab-btn:hover { color: var(--text); background: var(--panel-2); }
+  .tab-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent);
+  }
+  .theme-btn {
+    padding: 6px 11px;
+    font: 12px var(--mono);
+    background: var(--panel);
+  }
+  .search-form { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  input[type="text"] {
+    flex: 1;
+    min-width: 220px;
+    padding: 10px 13px;
+    font: 14px var(--mono);
+    box-shadow: var(--shadow);
+  }
+  input[type="text"]:focus, textarea:focus, select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  select, .btn { padding: 10px 14px; font-size: 13px; font-weight: 600; box-shadow: var(--shadow); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .pill-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
+  .chip {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    padding: 5px 10px;
+    border-radius: 6px;
+    font: 12px var(--mono);
+  }
+  .chip:hover, .chip.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .status-strip {
+    margin-top: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font: 12px var(--mono);
+    color: var(--muted);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+  }
+  .card h2 {
+    margin: 0 0 11px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  .kv { display: grid; grid-template-columns: 105px 1fr; gap: 6px 10px; font-size: 13px; }
+  .k { color: var(--muted); }
+  .v { font-family: var(--mono); word-break: break-word; font-weight: 500; }
+  .flags { display: flex; gap: 7px; flex-wrap: wrap; }
+  .flag {
+    padding: 4px 8px;
+    border-radius: 6px;
+    font: 11px var(--mono);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    background: var(--panel-2);
+  }
+  .flag.bad { border-color: rgba(185, 28, 28, 0.45); color: var(--bad); background: var(--bad-soft); font-weight: 600; }
+  .flag.info { border-color: var(--accent-line); color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+  .flag.ok { border-color: rgba(21, 128, 61, 0.4); color: var(--ok); background: var(--ok-soft); font-weight: 600; }
+  .flag.warn { border-color: rgba(180, 83, 9, 0.45); color: var(--warn); background: var(--warn-soft); font-weight: 600; }
+  .raw-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .raw-tabs button { padding: 6px 11px; font: 12px var(--mono); }
+  .raw-tabs button.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  pre {
+    margin: 0;
+    background: var(--code-bg);
+    color: var(--code-text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 13px 14px;
+    overflow: auto;
+    max-height: 310px;
+    font: 12px/1.5 var(--mono);
+  }
+  .hidden { display: none !important; }
+  textarea {
+    width: 100%;
+    min-height: 112px;
+    padding: 11px 13px;
+    font: 13px/1.5 var(--mono);
+    resize: vertical;
+  }
+  .batch-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font: 11px var(--sans); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  td.mono { font-family: var(--mono); font-size: 12px; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+  }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi .val { font: 700 18px var(--mono); margin-top: 4px; color: var(--text); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <img src="/brand/mark.svg" alt="Veyra">
+      <div>
+        <h1>Vey<span>ra</span></h1>
+        <div class="sub">Verify everything behind an address. Geolocation, ASN, RFC 8805 GeoFeed, Starlink, Threats &amp; RDAP</div>
+      </div>
+    </div>
+    <div class="hdr-right">
+      <div class="meta-pill" id="engineMeta">loading engine...</div>
+      <button type="button" class="theme-btn" id="themeToggle" data-theme-toggle>Dark theme</button>
+    </div>
+  </header>
+
+  <nav class="view-tabs" aria-label="Console Views">
+    <button type="button" class="tab-btn active" data-view="lookup">Lookup Inspector</button>
+    <button type="button" class="tab-btn" data-view="batch">Batch Lookup (POST /api/lookup)</button>
+    <button type="button" class="tab-btn" data-view="engine">Engine &amp; 16 Feeds</button>
+  </nav>
+
+  <section id="view-lookup">
+    <form id="lookupForm" class="search-form">
+      <input type="text" id="ipInput" placeholder="Enter IPv4 or IPv6 (empty = client IP)" autocomplete="off">
+      <select id="sourceSelect">
+        <option value="">auto (configured mode)</option>
+        <option value="local">local + cached RDAP</option>
+        <option value="mmdb">mmdb only (&lt;0.6 ms)</option>
+      </select>
+      <button type="submit" class="btn primary">Verify IP</button>
+    </form>
+
+    <div class="pill-row">
+      <button type="button" class="chip" data-ip="">My IP</button>
+      <button type="button" class="chip" data-ip="182.8.97.70">182.8.97.70 (Telkomsel)</button>
+      <button type="button" class="chip" data-ip="103.58.101.31">103.58.101.31 (Biznet Gio)</button>
+      <button type="button" class="chip" data-ip="182.253.100.1">182.253.100.1 (Biznet)</button>
+      <button type="button" class="chip" data-ip="103.228.240.1">103.228.240.1 (Starlink ID)</button>
+      <button type="button" class="chip" data-ip="8.8.8.8">8.8.8.8 (Google)</button>
+      <button type="button" class="chip" data-ip="1.1.1.1">1.1.1.1 (Cloudflare)</button>
+    </div>
+
+    <div class="status-strip" id="lookupMeta">Ready.</div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Location &amp; Coordinates</h2>
+        <div class="kv" id="geoBox"><div class="k">status</div><div class="v">ready</div></div>
+      </div>
+      <div class="card">
+        <h2>ASN &amp; RIR Abuse Contact</h2>
+        <div class="kv" id="asnBox"></div>
+      </div>
+      <div class="card">
+        <h2>Privacy, Threat &amp; Network Signals</h2>
+        <div class="flags" id="flagBox"></div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <div class="raw-tabs">
+        <button type="button" class="active" data-tab="locate">GET /api/lookup/{ip}</button>
+        <button type="button" data-tab="cit">GET /{ip} (cit-geoip)</button>
+        <button type="button" data-tab="field">GET /api/lookup/{ip}/city</button>
+        <button type="button" data-tab="stats">GET /stats</button>
+        <button type="button" data-tab="metrics">GET /metrics</button>
+      </div>
+      <pre id="rawOutput">{}</pre>
+    </div>
+  </section>
+
+  <section id="view-batch" class="hidden">
+    <div class="card" style="margin-top:16px">
+      <h2>Batch IP Verification (Up to 100 deduplicated IPs in parallel)</h2>
+      <textarea id="batchInput" spellcheck="false">182.8.97.70
+103.58.101.31
+103.228.240.1
+8.8.8.8
+127.0.0.1</textarea>
+      <div class="batch-actions">
+        <button type="button" class="btn primary" id="batchRunBtn">Verify Batch</button>
+        <span class="meta-pill" id="batchMeta">ready</span>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>IP</th>
+              <th>Country / City</th>
+              <th>ASN / RIR</th>
+              <th>Signals</th>
+              <th>Abuse Email</th>
+            </tr>
+          </thead>
+          <tbody id="batchBody">
+            <tr><td colspan="5" class="k">Click Verify Batch to query POST /api/lookup</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-engine" class="hidden">
+    <div class="kpi-grid" id="engineKpis"></div>
+    <div class="grid">
+      <div class="card">
+        <h2>Memory-Mapped Databases (6 Layers)</h2>
+        <div class="kv" id="dbGrid"></div>
+      </div>
+      <div class="card">
+        <h2>Open Intelligence Feeds (Daily 00:01 UTC+7)</h2>
+        <div class="kv" id="feedGrid"></div>
+      </div>
+      <div class="card">
+        <h2>Resolution Hit Counters</h2>
+        <div class="kv" id="counterGrid"></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let lastLocate = {}, lastCit = {}, lastField = '', lastStats = {}, lastMetrics = '', activeTab = 'locate';
+
+function escHtml(v) {
+  if (v == null || v === '') return '—';
+  return String(v).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function kvRow(k, v) {
+  return `<div class="k">${escHtml(k)}</div><div class="v">${escHtml(v)}</div>`;
+}
+
+function applyTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  $('themeToggle').textContent = next === 'dark' ? 'Light theme' : 'Dark theme';
+  try { localStorage.setItem('veyra-theme', next); } catch {}
+}
+
+function initTheme() {
+  const qTheme = new URLSearchParams(location.search).get('theme');
+  if (qTheme === 'dark' || qTheme === 'light') {
+    applyTheme(qTheme);
+    return;
+  }
+  let saved = null;
+  try { saved = localStorage.getItem('veyra-theme'); } catch {}
+  if (saved === 'dark' || saved === 'light') {
+    applyTheme(saved);
+  } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+    applyTheme('dark');
+  } else {
+    applyTheme('light');
+  }
+}
+
+function switchView(view) {
+  document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
+  ['lookup', 'batch', 'engine'].forEach((v) => $(`view-${v}`).classList.toggle('hidden', v !== view));
+  if (view === 'engine') loadStats();
+}
+
+function renderTab() {
+  let out = '';
+  if (activeTab === 'locate') out = JSON.stringify(lastLocate, null, 2);
+  else if (activeTab === 'cit') out = JSON.stringify(lastCit, null, 2);
+  else if (activeTab === 'field') out = lastField || '(not queried)';
+  else if (activeTab === 'stats') out = JSON.stringify(lastStats, null, 2);
+  else out = lastMetrics || '# loading';
+  $('rawOutput').textContent = out;
+}
+
+async function runLookup(ip) {
+  document.querySelectorAll('.chip').forEach((b) => b.classList.toggle('active', b.dataset.ip === ip));
+  const src = $('sourceSelect').value;
+  const qs = src ? `?source=${encodeURIComponent(src)}` : '';
+  const pathLoc = ip ? `/api/lookup/${encodeURIComponent(ip)}${qs}` : `/api/lookup/${qs}`;
+  const t0 = performance.now();
+  const locRes = await fetch(pathLoc);
+  const elapsedMs = (performance.now() - t0).toFixed(1);
+  const srcHdr = locRes.headers.get('x-veyra-source') || 'n/a';
+  lastLocate = await locRes.json();
+
+  if (ip) {
+    const [citRes, cityRes] = await Promise.all([
+      fetch(`/${encodeURIComponent(ip)}${qs}`),
+      fetch(`/api/lookup/${encodeURIComponent(ip)}/city${qs}`),
+    ]);
+    lastCit = citRes.ok ? await citRes.json() : { status: citRes.status };
+    lastField = cityRes.ok ? await cityRes.text() : `${cityRes.status} ${cityRes.statusText}`;
+  } else {
+    lastCit = { note: 'enter IP to query GET /{ip}' };
+    lastField = 'enter IP to query GET /api/lookup/{ip}/city';
+  }
+
+  const asn = lastLocate.asn || {};
+  const ab = lastLocate.abuse || {};
+  $('lookupMeta').textContent = `source=${srcHdr} · elapsed=${elapsedMs} ms · route=${asn.route || 'n/a'}`;
+
+  $('geoBox').innerHTML = [
+    kvRow('ip', lastLocate.ip),
+    kvRow('country', `${lastLocate.country || '—'} (${lastLocate.country_code || '—'})`),
+    kvRow('city', [lastLocate.city, lastLocate.subdivision, lastLocate.postal_code].filter(Boolean).join(', ')),
+    kvRow('coords', lastLocate.latitude != null ? `${lastLocate.latitude}, ${lastLocate.longitude}` : null),
+    kvRow('time_zone', lastLocate.time_zone),
+    kvRow('currency', [lastLocate.currency_code, lastLocate.calling_code ? `+${lastLocate.calling_code}` : null].filter(Boolean).join(' · ')),
+  ].join('');
+
+  $('asnBox').innerHTML = [
+    kvRow('asn', asn.asn),
+    kvRow('org', asn.name),
+    kvRow('route', asn.route),
+    kvRow('domain', asn.domain),
+    kvRow('type / rir', [asn.type, asn.rir].filter(Boolean).join(' · ')),
+    kvRow('abuse', [ab.name, ab.email, ab.network].filter(Boolean).join(' · ')),
+  ].join('');
+
+  const p = lastLocate.privacy || {};
+  const badges = [
+    ['is_hosting', p.is_hosting, 'info'],
+    ['is_satellite', lastLocate.is_satellite, 'info'],
+    ['is_anycast', lastLocate.is_anycast, 'ok'],
+    ['is_vpn', p.is_vpn, 'bad'],
+    ['is_proxy', p.is_proxy, 'bad'],
+    ['is_tor', p.is_tor, 'bad'],
+    ['is_icloud_relay', p.is_icloud_relay, 'info'],
+    ['is_abuser', p.is_abuser, 'bad'],
+    ['is_bogon', p.is_bogon, 'warn'],
+  ];
+  $('flagBox').innerHTML = badges
+    .map(([k, on, cls]) => `<span class="flag ${on ? cls : ''}">${escHtml(k)}: ${Boolean(on)}</span>`)
+    .join('');
+  renderTab();
+}
+
+async function runBatch() {
+  const ips = $('batchInput').value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  if (!ips.length) return;
+  const t0 = performance.now();
+  const res = await fetch('/api/lookup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(ips),
+  });
+  const elapsedMs = (performance.now() - t0).toFixed(1);
+  const data = await res.json();
+  $('batchMeta').textContent = `${ips.length} IPs · ${elapsedMs} ms · HTTP ${res.status}`;
+  $('batchBody').innerHTML = ips.map((ip) => {
+    const r = data[ip];
+    if (!r) return `<tr><td class="mono">${escHtml(ip)}</td><td colspan="4">not found</td></tr>`;
+    const loc = [r.city, r.subdivision, r.country_code].filter(Boolean).join(', ') || (r.privacy?.is_bogon ? 'bogon / reserved' : '—');
+    const asn = r.asn ? `${r.asn.asn || ''} ${r.asn.name || ''}${r.asn.rir ? ` (${r.asn.rir})` : ''}` : '—';
+    const sigs = [];
+    if (r.privacy?.is_hosting) sigs.push('hosting');
+    if (r.is_satellite) sigs.push('satellite');
+    if (r.is_anycast) sigs.push('anycast');
+    if (r.privacy?.is_tor) sigs.push('tor');
+    if (r.privacy?.is_vpn) sigs.push('vpn');
+    if (r.privacy?.is_abuser) sigs.push('abuser');
+    if (r.privacy?.is_bogon) sigs.push('bogon');
+    return `<tr>
+      <td class="mono">${escHtml(ip)}</td>
+      <td>${escHtml(loc)}</td>
+      <td class="mono">${escHtml(asn)}</td>
+      <td class="mono">${escHtml(sigs.join(', ') || 'residential/isp')}</td>
+      <td class="mono">${escHtml(r.abuse?.email)}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadStats() {
+  const [stRes, metRes] = await Promise.all([fetch('/stats'), fetch('/metrics')]);
+  lastStats = await stRes.json();
+  lastMetrics = await metRes.text();
+  const u = lastStats.updater || {};
+  const en = lastStats.enrich || {};
+  const dbs = lastStats.dbs || {};
+  const cnt = lastStats.counters || {};
+  const gfTotal = (en.geofeed_v4_entries || 0) + (en.geofeed_v6_entries || 0);
+  $('engineMeta').textContent = `v${lastStats.version} · mode=${lastStats.mode} · geofeeds=${gfTotal.toLocaleString()} · update=${u.schedule || 'off'}`;
+
+  $('engineKpis').innerHTML = [
+    ['Version', `v${lastStats.version}`],
+    ['Mode', lastStats.mode],
+    ['Total Requests', (cnt.requests_total || 0).toLocaleString()],
+    ['SQLite Cache', lastStats.cache_entries ?? 0],
+    ['RDAP CIDR Cache', lastStats.rdap_cache_entries ?? 0],
+    ['Daily Updater', u.schedule || 'disabled'],
+  ].map(([l, v]) => `<div class="kpi"><div class="lbl">${escHtml(l)}</div><div class="val">${escHtml(v)}</div></div>`).join('');
+
+  $('dbGrid').innerHTML = [
+    kvRow('Merged-IP MMDB', dbs.city_loaded ? 'loaded (mmap)' : 'missing'),
+    kvRow('IP2Location BIN', dbs.ip2location_bin_loaded ? 'loaded (mmap)' : 'missing'),
+    kvRow('DB-IP City MMDB', dbs.fallback_city_loaded ? 'loaded (mmap)' : 'missing'),
+    kvRow('Country MMDB', dbs.country_loaded ? 'loaded (mmap)' : 'missing'),
+    kvRow('ASN MMDB', dbs.asn_loaded ? 'loaded (mmap)' : 'missing'),
+    kvRow('OpenASN MMDB', dbs.openasn_loaded ? 'loaded (mmap)' : 'missing'),
+  ].join('');
+
+  $('feedGrid').innerHTML = [
+    kvRow('GeoFeed v4 / v6', `${(en.geofeed_v4_entries || 0).toLocaleString()} / ${(en.geofeed_v6_entries || 0).toLocaleString()}`),
+    kvRow('Starlink CSV', (en.starlink_entries || 0).toLocaleString()),
+    kvRow('ISO Subdivisions', (en.iso_subdivisions || 0).toLocaleString()),
+    kvRow('Tor Exits', (en.tor_exit_ips || 0).toLocaleString()),
+    kvRow('IPSum L3', (en.abuser_ips || 0).toLocaleString()),
+    kvRow('Spamhaus v4/v6', `${en.spamhaus_v4_ranges || 0} / ${en.spamhaus_v6_ranges || 0}`),
+    kvRow('iCloud Relay v4/v6', `${en.icloud_relay_v4_ranges || 0} / ${en.icloud_relay_v6_ranges || 0}`),
+  ].join('');
+
+  $('counterGrid').innerHTML = [
+    kvRow('hits_mmdb', cnt.hits_mmdb ?? 0),
+    kvRow('hits_cache', cnt.hits_cache ?? 0),
+    kvRow('hits_rdap_live', cnt.hits_rdap_live ?? 0),
+    kvRow('hits_rdap_cache', cnt.hits_rdap_cache ?? 0),
+    kvRow('hits_bogon', cnt.hits_bogon ?? 0),
+    kvRow('hits_iplocate', cnt.hits_iplocate ?? 0),
+  ].join('');
+
+  if (activeTab === 'stats' || activeTab === 'metrics') renderTab();
+}
+
+$('themeToggle').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+});
+document.querySelectorAll('[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+$('lookupForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  runLookup($('ipInput').value.trim());
+});
+document.querySelectorAll('.chip').forEach((btn) => btn.addEventListener('click', () => {
+  $('ipInput').value = btn.dataset.ip;
+  runLookup(btn.dataset.ip);
+}));
+document.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('click', async () => {
+  document.querySelectorAll('[data-tab]').forEach((b) => b.classList.remove('active'));
+  btn.classList.add('active');
+  activeTab = btn.dataset.tab;
+  if (activeTab === 'stats' || activeTab === 'metrics') await loadStats();
+  renderTab();
+}));
+$('batchRunBtn').addEventListener('click', runBatch);
+
+initTheme();
+const initIp = new URLSearchParams(location.search).get('ip') ?? '182.8.97.70';
+$('ipInput').value = initIp;
+loadStats();
+runLookup(initIp);
+</script>
+</body>
+</html>
