@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: docker/axum/Dockerfile
-    image: veyra-axum:${VEYRA_VERSION:-1.2.0}
+    image: veyra-axum:${VEYRA_VERSION:-1.3.0}
     pull_policy: build
     restart: unless-stopped
     init: true
@@ -69,7 +69,7 @@ services:
     build:
       context: .
       dockerfile: docker/nginx/Dockerfile
-    image: veyra-nginx:${VEYRA_VERSION:-1.2.0}
+    image: veyra-nginx:${VEYRA_VERSION:-1.3.0}
     pull_policy: build
     restart: unless-stopped
     init: true
