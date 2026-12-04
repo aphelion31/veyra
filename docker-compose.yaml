@@ -1,0 +1,51 @@
+services:
+  veyra:
+    build: .
+    image: veyra:${VEYRA_VERSION:-1.0.0}
+    container_name: veyra
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      BIND_ADDR: "0.0.0.0"
+      PORT: "8080"
+      CITY_DB_FILE: "/data/Merged-IP.mmdb"
+      IP2LOCATION_BIN_FILE: "/data/IP2LOCATION-LITE-DB11.BIN"
+      IP2LOCATION_DB_FILE: "${IP2LOCATION_DB_FILE:-}"
+      FALLBACK_CITY_DB_FILE: "/data/dbip-city-lite.mmdb"
+      COUNTRY_DB_FILE: "/data/ip-to-country.mmdb"
+      ASN_DB_FILE: "/data/ip-to-asn.mmdb"
+      OPENASN_DB_FILE: "/data/openasn.mmdb"
+      ICLOUD_RELAY_FILE: "/data/icloud-relay.csv"
+      ABUSER_LIST_FILE: "/data/ipsum-l3.txt"
+      IANA_ASN1_FILE: "/data/iana-asn-1.csv"
+      IANA_ASN2_FILE: "/data/iana-asn-2.csv"
+      GEOFEED_FILE: "/data/geofeeds.csv"
+      STARLINK_GEOFEED_FILE: "/data/starlink-geofeed.csv"
+      TOR_EXITS_FILE: "/data/tor-exits.txt"
+      SPAMHAUS_DROP_V4_FILE: "/data/spamhaus-drop.txt"
+      SPAMHAUS_DROP_V6_FILE: "/data/spamhaus-dropv6.txt"
+      ISO_STATES_FILE: "/data/states.csv"
+      CORS_ORIGIN: "${CORS_ORIGIN:-*}"
+      LOOKUP_MODE: "${LOOKUP_MODE:-auto}"
+      IPLOCATE_API_KEY: "${IPLOCATE_API_KEY:-}"
+      IPLOCATE_CACHE_DB: "/data/cache.sqlite"
+      IPLOCATE_CACHE_TTL_DAYS: "${IPLOCATE_CACHE_TTL_DAYS:-30}"
+      IPLOCATE_MIN_REMAINING: "${IPLOCATE_MIN_REMAINING:-50}"
+      RDAP_ENABLED: "${RDAP_ENABLED:-true}"
+      RDAP_TIMEOUT_MS: "${RDAP_TIMEOUT_MS:-2500}"
+      AUTO_UPDATE_ENABLED: "${AUTO_UPDATE_ENABLED:-true}"
+      AUTO_UPDATE_AT: "${AUTO_UPDATE_AT:-00:01}"
+      AUTO_UPDATE_TZ_OFFSET_HOURS: "${AUTO_UPDATE_TZ_OFFSET_HOURS:-7}"
+      AUTO_UPDATE_ON_BOOT: "${AUTO_UPDATE_ON_BOOT:-false}"
+      IP2LOCATION_IPV6: "${IP2LOCATION_IPV6:-false}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - ./data:/data:rw
+    ports:
+      - "127.0.0.1:8080:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 128M

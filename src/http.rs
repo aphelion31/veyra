@@ -1,0 +1,864 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::OnceCell;
+
+use crate::cache::SqliteCache;
+use crate::enrich::EnrichEngine;
+use crate::mmdb::MmdbEngine;
+use crate::model::{
+    AbuseInfo, CitGeoIpResponse, IpLocateResponse, IpRecord, LookupSource, is_bogon, parse_ip,
+};
+use crate::rdap::RdapClient;
+use crate::updater::Updater;
+use crate::upstream::IpLocateClient;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LookupMode {
+    Local,
+    Hybrid,
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub requests_total: AtomicU64,
+    pub hits_cache: AtomicU64,
+    pub hits_iplocate: AtomicU64,
+    pub hits_mmdb: AtomicU64,
+    pub hits_bogon: AtomicU64,
+    pub hits_rdap_cache: AtomicU64,
+    pub hits_rdap_live: AtomicU64,
+}
+
+pub struct AppState {
+    pub mmdb: Arc<MmdbEngine>,
+    pub enrich: Arc<EnrichEngine>,
+    pub cache: Option<Arc<SqliteCache>>,
+    pub upstream: Option<Arc<IpLocateClient>>,
+    pub rdap: Option<Arc<RdapClient>>,
+    pub updater: Option<Arc<Updater>>,
+    pub cors_origin: String,
+    pub mode: LookupMode,
+    pub cache_ttl_secs: u64,
+    pub counters: Counters,
+    pub rdap_inflight: Mutex<HashMap<String, Arc<OnceCell<Option<AbuseInfo>>>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LookupQuery {
+    pub source: Option<String>,
+    pub refresh: Option<bool>,
+    pub rdap: Option<bool>,
+    pub callback: Option<String>,
+}
+
+const MAX_BULK_IPS: usize = 100;
+const MAX_BULK_CONCURRENCY: usize = 8;
+const UI_HTML: &str = include_str!("ui.html");
+const MARK_SVG: &str = include_str!("../assets/brand/veyra-mark.svg");
+const FAVICON_ICO: &[u8] = include_bytes!("../assets/brand/favicon.ico");
+static HDR_SOURCE: HeaderName = HeaderName::from_static("x-veyra-source");
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/actuator/health", get(health))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/actuator/prometheus", get(metrics))
+        .route("/stats", get(stats))
+        .route("/ui", get(ui_page))
+        .route("/favicon.svg", get(brand_svg))
+        .route("/brand/mark.svg", get(brand_svg))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/api/lookup", get(iplocate_self).post(iplocate_bulk))
+        .route("/api/lookup/", get(iplocate_self))
+        .route("/api/lookup/{ip}", get(iplocate_single))
+        .route("/api/lookup/{ip}/{field}", get(iplocate_field))
+        .route("/", get(cit_header_or_root).post(cit_bulk))
+        .route("/{ip}", get(cit_single))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            cors_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn cors_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut resp = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+
+    let origin =
+        HeaderValue::from_str(&state.cors_origin).unwrap_or_else(|_| HeaderValue::from_static("*"));
+    let headers = resp.headers_mut();
+    headers.insert(
+        HeaderName::from_static("access-control-allow-origin"),
+        origin,
+    );
+    headers.insert(
+        HeaderName::from_static("access-control-allow-methods"),
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        HeaderName::from_static("access-control-allow-headers"),
+        HeaderValue::from_static("Content-Type, X-API-Key, X-Geoip-Address"),
+    );
+    headers.insert(
+        HeaderName::from_static("access-control-expose-headers"),
+        HeaderValue::from_static("X-Veyra-Source"),
+    );
+    resp
+}
+
+async fn ui_page() -> Html<&'static str> {
+    Html(UI_HTML)
+}
+
+async fn brand_svg() -> Response {
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+        )],
+        MARK_SVG,
+    )
+        .into_response()
+}
+
+async fn favicon_ico() -> Response {
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("image/x-icon"),
+        )],
+        FAVICON_ICO,
+    )
+        .into_response()
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "UP" }))
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    let dbs = state.mmdb.status();
+    let en = state.enrich.status();
+    let cache_entries = state.cache.as_ref().map_or(0, |c| c.count());
+    let rdap_entries = state.cache.as_ref().map_or(0, |c| c.rdap_count());
+    let upd = state.updater.as_ref().map(|u| u.status());
+
+    let mut out = String::with_capacity(1536);
+    let _ = writeln!(
+        out,
+        "# HELP veyra_requests_total Total IP lookup requests\n# TYPE veyra_requests_total counter\nveyra_requests_total {}\n\
+         # HELP veyra_hits_total Hits by resolution source\n# TYPE veyra_hits_total counter\n\
+         veyra_hits_total{{source=\"cache\"}} {}\n\
+         veyra_hits_total{{source=\"iplocate\"}} {}\n\
+         veyra_hits_total{{source=\"mmdb\"}} {}\n\
+         veyra_hits_total{{source=\"bogon\"}} {}\n\
+         veyra_hits_total{{source=\"rdap_cache\"}} {}\n\
+         veyra_hits_total{{source=\"rdap_live\"}} {}\n\
+         # HELP veyra_cache_entries Cached entries in SQLite\n# TYPE veyra_cache_entries gauge\n\
+         veyra_cache_entries {}\n\
+         veyra_rdap_cache_entries {}\n\
+         # HELP veyra_db_loaded Whether local database is memory-mapped (1=yes,0=no)\n# TYPE veyra_db_loaded gauge\n\
+         veyra_db_loaded{{db=\"city\"}} {}\n\
+         veyra_db_loaded{{db=\"ip2location_bin\"}} {}\n\
+         veyra_db_loaded{{db=\"fallback_city\"}} {}\n\
+         veyra_db_loaded{{db=\"country\"}} {}\n\
+         veyra_db_loaded{{db=\"asn\"}} {}\n\
+         veyra_db_loaded{{db=\"openasn\"}} {}\n\
+         # HELP veyra_feed_entries Loaded entries per open intelligence feed\n# TYPE veyra_feed_entries gauge\n\
+         veyra_feed_entries{{feed=\"geofeed_v4\"}} {}\n\
+         veyra_feed_entries{{feed=\"geofeed_v6\"}} {}\n\
+         veyra_feed_entries{{feed=\"starlink\"}} {}\n\
+         veyra_feed_entries{{feed=\"tor_exits\"}} {}\n\
+         veyra_feed_entries{{feed=\"ipsum_abusers\"}} {}\n\
+         veyra_feed_entries{{feed=\"spamhaus_v4\"}} {}\n\
+         veyra_feed_entries{{feed=\"spamhaus_v6\"}} {}\n\
+         veyra_feed_entries{{feed=\"icloud_relay_v4\"}} {}\n\
+         veyra_feed_entries{{feed=\"icloud_relay_v6\"}} {}\n\
+         veyra_feed_entries{{feed=\"iso_subdivisions\"}} {}",
+        state.counters.requests_total.load(Ordering::Relaxed),
+        state.counters.hits_cache.load(Ordering::Relaxed),
+        state.counters.hits_iplocate.load(Ordering::Relaxed),
+        state.counters.hits_mmdb.load(Ordering::Relaxed),
+        state.counters.hits_bogon.load(Ordering::Relaxed),
+        state.counters.hits_rdap_cache.load(Ordering::Relaxed),
+        state.counters.hits_rdap_live.load(Ordering::Relaxed),
+        cache_entries,
+        rdap_entries,
+        u8::from(dbs.city_loaded),
+        u8::from(dbs.ip2location_bin_loaded),
+        u8::from(dbs.fallback_city_loaded),
+        u8::from(dbs.country_loaded),
+        u8::from(dbs.asn_loaded),
+        u8::from(dbs.openasn_loaded),
+        en.geofeed_v4_entries,
+        en.geofeed_v6_entries,
+        en.starlink_entries,
+        en.tor_exit_ips,
+        en.abuser_ips,
+        en.spamhaus_v4_ranges,
+        en.spamhaus_v6_ranges,
+        en.icloud_relay_v4_ranges,
+        en.icloud_relay_v6_ranges,
+        en.iso_subdivisions,
+    );
+
+    if let Some(u) = upd {
+        let _ = writeln!(
+            out,
+            "# HELP veyra_updater_next_run_timestamp Next scheduled daily auto-update Unix timestamp\n# TYPE veyra_updater_next_run_timestamp gauge\n\
+             veyra_updater_next_run_timestamp {}\n\
+             veyra_updater_last_run_timestamp {}",
+            u.next_run_epoch.unwrap_or(0),
+            u.last_run_epoch.unwrap_or(0),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        [(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        out,
+    )
+        .into_response()
+}
+
+async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let dbs = state.mmdb.status();
+    let enrich = state.enrich.status();
+    let cache_entries = state.cache.as_ref().map(|c| c.count());
+    let rdap_cache_entries = state.cache.as_ref().map(|c| c.rdap_count());
+    let remaining = state.upstream.as_ref().and_then(|u| u.remaining());
+    let reset = state.upstream.as_ref().and_then(|u| u.reset_at());
+    let updater = state.updater.as_ref().map(|u| u.status());
+
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": state.mode,
+        "dbs": dbs,
+        "enrich": enrich,
+        "cache_enabled": state.cache.is_some(),
+        "cache_entries": cache_entries,
+        "rdap_enabled": state.rdap.is_some(),
+        "rdap_cache_entries": rdap_cache_entries,
+        "updater": updater,
+        "counters": {
+            "requests_total": state.counters.requests_total.load(Ordering::Relaxed),
+            "hits_cache": state.counters.hits_cache.load(Ordering::Relaxed),
+            "hits_iplocate": state.counters.hits_iplocate.load(Ordering::Relaxed),
+            "hits_mmdb": state.counters.hits_mmdb.load(Ordering::Relaxed),
+            "hits_bogon": state.counters.hits_bogon.load(Ordering::Relaxed),
+            "hits_rdap_cache": state.counters.hits_rdap_cache.load(Ordering::Relaxed),
+            "hits_rdap_live": state.counters.hits_rdap_live.load(Ordering::Relaxed),
+        },
+        "iplocate_configured": state.upstream.is_some(),
+        "iplocate_ratelimit_remaining": remaining,
+        "iplocate_ratelimit_reset": reset,
+    }))
+}
+
+async fn cit_header_or_root(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    let Some(raw_ip) = headers.get("x-geoip-address").and_then(|v| v.to_str().ok()) else {
+        // Only serve the Web UI to browsers requesting HTML; API callers still get cit-geoip's 404.
+        let wants_html = headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"));
+        if wants_html {
+            return Html(UI_HTML).into_response();
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(ip) = parse_ip(raw_ip) else {
+        return (StatusCode::BAD_REQUEST, "Invalid IP address given").into_response();
+    };
+    let force_local = is_force_local(&query);
+    let force_refresh = query.refresh.unwrap_or(false);
+
+    let Some((record, source)) = resolve(&state, ip, force_local, force_refresh, false).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let dto = record.to_cit_geoip();
+    let mut out = HeaderMap::new();
+    set_opt_hdr(&mut out, "x-geoip-country", dto.country.as_deref());
+    set_opt_hdr(&mut out, "x-geoip-stateprov", dto.stateprov.as_deref());
+    set_opt_hdr(&mut out, "x-geoip-city", dto.city.as_deref());
+    set_opt_hdr(&mut out, "x-geoip-latitude", dto.latitude.as_deref());
+    set_opt_hdr(&mut out, "x-geoip-longitude", dto.longitude.as_deref());
+    set_opt_hdr(&mut out, "x-geoip-continent", dto.continent.as_deref());
+    set_opt_hdr(&mut out, "x-geoip-timezone", dto.timezone.as_deref());
+    if let Some(asn) = dto.asn {
+        set_opt_hdr(&mut out, "x-geoip-asn", Some(&asn.to_string()));
+    }
+    set_opt_hdr(
+        &mut out,
+        "x-geoip-asnorganization",
+        dto.asn_organization.as_deref(),
+    );
+    set_opt_hdr(&mut out, "x-geoip-isp", dto.isp.as_deref());
+    set_opt_hdr(
+        &mut out,
+        "x-geoip-organization",
+        dto.organization.as_deref(),
+    );
+    out.insert(
+        HDR_SOURCE.clone(),
+        HeaderValue::from_static(source.as_header_value()),
+    );
+
+    (StatusCode::NO_CONTENT, out).into_response()
+}
+
+async fn cit_single(
+    State(state): State<Arc<AppState>>,
+    Path(raw_ip): Path<String>,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    let Some(ip) = parse_ip(&raw_ip) else {
+        return (StatusCode::BAD_REQUEST, "Invalid IP address given").into_response();
+    };
+    let force_local = is_force_local(&query);
+    let force_refresh = query.refresh.unwrap_or(false);
+
+    let Some((record, source)) = resolve(&state, ip, force_local, force_refresh, false).await
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HDR_SOURCE.clone(),
+        HeaderValue::from_static(source.as_header_value()),
+    );
+    (StatusCode::OK, headers, Json(record.to_cit_geoip())).into_response()
+}
+
+async fn cit_bulk(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LookupQuery>,
+    Json(ips): Json<Vec<String>>,
+) -> Response {
+    if ips.len() > MAX_BULK_IPS {
+        return (StatusCode::BAD_REQUEST, "Too many addresses").into_response();
+    }
+    let force_local = is_force_local(&query);
+    let force_refresh = query.refresh.unwrap_or(false);
+
+    let mut parsed = Vec::with_capacity(ips.len());
+    let mut seen = HashSet::with_capacity(ips.len());
+    let mut unique = Vec::with_capacity(ips.len());
+    for raw in ips {
+        let trimmed = raw.trim().to_owned();
+        let Some(ip) = parse_ip(&trimmed) else {
+            return (StatusCode::BAD_REQUEST, "Invalid IP address given").into_response();
+        };
+        if seen.insert(ip) {
+            unique.push(ip);
+        }
+        parsed.push((trimmed, ip));
+    }
+
+    let state_ref = &*state;
+    let resolved: HashMap<IpAddr, CitGeoIpResponse> = stream::iter(unique)
+        .map(|ip| async move {
+            resolve(state_ref, ip, force_local, force_refresh, false)
+                .await
+                .map(|(record, _)| (ip, record.to_cit_geoip()))
+        })
+        .buffer_unordered(MAX_BULK_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+
+    let mut out = BTreeMap::<String, CitGeoIpResponse>::new();
+    for (raw, ip) in parsed {
+        if let Some(dto) = resolved.get(&ip) {
+            out.insert(raw, dto.clone());
+        }
+    }
+
+    Json(out).into_response()
+}
+
+async fn iplocate_self(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    let client_ip = extract_client_ip(&headers, connect_info.map(|c| c.0.0.ip()))
+        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+    iplocate_for_ip(&state, client_ip, &query).await
+}
+
+async fn iplocate_single(
+    State(state): State<Arc<AppState>>,
+    Path(raw_ip): Path<String>,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    let Some(ip) = parse_ip(&raw_ip) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid IP address" })),
+        )
+            .into_response();
+    };
+    iplocate_for_ip(&state, ip, &query).await
+}
+
+async fn iplocate_field(
+    State(state): State<Arc<AppState>>,
+    Path((raw_ip, field)): Path<(String, String)>,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    let Some(ip) = parse_ip(&raw_ip) else {
+        return (StatusCode::BAD_REQUEST, "Invalid IP address").into_response();
+    };
+    let field_name = field.trim();
+    if !is_supported_field(field_name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let (locate, source) = if is_bogon(ip) {
+        state
+            .counters
+            .requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        state.counters.hits_bogon.fetch_add(1, Ordering::Relaxed);
+        (IpLocateResponse::bogon(ip), LookupSource::Bogon)
+    } else {
+        let force_local = is_force_local(&query);
+        let force_refresh = query.refresh.unwrap_or(false);
+        let allow_rdap = field_name == "abuse_email" && allow_rdap_for(&query);
+        let Some((record, src)) = resolve(&state, ip, force_local, force_refresh, allow_rdap).await
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        (record.locate, src)
+    };
+
+    let Some(val) = extract_single_field(&locate, field_name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HDR_SOURCE.clone(),
+        HeaderValue::from_static(source.as_header_value()),
+    );
+    (StatusCode::OK, headers, val).into_response()
+}
+
+fn is_supported_field(field: &str) -> bool {
+    matches!(
+        field,
+        "ip" | "country"
+            | "country_code"
+            | "continent"
+            | "city"
+            | "subdivision"
+            | "latitude"
+            | "longitude"
+            | "time_zone"
+            | "postal_code"
+            | "currency_code"
+            | "calling_code"
+            | "is_eu"
+            | "is_anycast"
+            | "is_satellite"
+            | "asn"
+            | "asn_name"
+            | "asn_route"
+            | "asn_type"
+            | "asn_rir"
+            | "company"
+            | "is_vpn"
+            | "is_proxy"
+            | "is_tor"
+            | "is_hosting"
+            | "is_abuser"
+            | "is_bogon"
+            | "is_icloud_relay"
+            | "abuse_email"
+    )
+}
+
+fn extract_single_field(loc: &IpLocateResponse, field: &str) -> Option<String> {
+    match field {
+        "ip" => Some(loc.ip.clone()),
+        "country" => loc.country.clone(),
+        "country_code" => loc.country_code.clone(),
+        "continent" => loc.continent.clone(),
+        "city" => loc.city.clone(),
+        "subdivision" => loc.subdivision.clone(),
+        "latitude" => loc.latitude.map(|v| format!("{v}")),
+        "longitude" => loc.longitude.map(|v| format!("{v}")),
+        "time_zone" => loc.time_zone.clone(),
+        "postal_code" => loc.postal_code.clone(),
+        "currency_code" => loc.currency_code.clone(),
+        "calling_code" => loc.calling_code.clone(),
+        "is_eu" => Some(loc.is_eu.to_string()),
+        "is_anycast" => Some(loc.is_anycast.to_string()),
+        "is_satellite" => Some(loc.is_satellite.to_string()),
+        "asn" => loc.asn.as_ref().and_then(|a| a.asn.clone()),
+        "asn_name" => loc.asn.as_ref().and_then(|a| a.name.clone()),
+        "asn_route" => loc.asn.as_ref().and_then(|a| a.route.clone()),
+        "asn_type" => loc.asn.as_ref().and_then(|a| a.asn_type.clone()),
+        "asn_rir" => loc.asn.as_ref().and_then(|a| a.rir.clone()),
+        "company" => loc.company.as_ref().and_then(|c| c.name.clone()),
+        "is_vpn" => Some(loc.privacy.is_vpn.to_string()),
+        "is_proxy" => Some(loc.privacy.is_proxy.to_string()),
+        "is_tor" => Some(loc.privacy.is_tor.to_string()),
+        "is_hosting" => Some(loc.privacy.is_hosting.to_string()),
+        "is_abuser" => Some(loc.privacy.is_abuser.to_string()),
+        "is_bogon" => Some(loc.privacy.is_bogon.to_string()),
+        "is_icloud_relay" => Some(loc.privacy.is_icloud_relay.to_string()),
+        "abuse_email" => loc.abuse.as_ref().and_then(|a| a.email.clone()),
+        _ => None,
+    }
+}
+
+async fn iplocate_bulk(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LookupQuery>,
+    Json(ips): Json<Vec<String>>,
+) -> Response {
+    if ips.len() > MAX_BULK_IPS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Too many IP addresses (max 100)" })),
+        )
+            .into_response();
+    }
+    let force_local = is_force_local(&query);
+    let force_refresh = query.refresh.unwrap_or(false);
+    let allow_rdap = allow_rdap_for(&query);
+
+    let mut parsed = Vec::with_capacity(ips.len());
+    let mut seen_public = HashSet::with_capacity(ips.len());
+    let mut unique_public = Vec::with_capacity(ips.len());
+    let mut bogon_count = 0u64;
+    for raw in ips {
+        let trimmed = raw.trim().to_owned();
+        let Some(ip) = parse_ip(&trimmed) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid IP address: {trimmed}") })),
+            )
+                .into_response();
+        };
+        if is_bogon(ip) {
+            bogon_count += 1;
+        } else if seen_public.insert(ip) {
+            unique_public.push(ip);
+        }
+        parsed.push((trimmed, ip));
+    }
+
+    if bogon_count > 0 {
+        state
+            .counters
+            .requests_total
+            .fetch_add(bogon_count, Ordering::Relaxed);
+        state
+            .counters
+            .hits_bogon
+            .fetch_add(bogon_count, Ordering::Relaxed);
+    }
+
+    let state_ref = &*state;
+    let resolved: HashMap<IpAddr, IpLocateResponse> = stream::iter(unique_public)
+        .map(|ip| async move {
+            resolve(state_ref, ip, force_local, force_refresh, allow_rdap)
+                .await
+                .map(|(record, _)| (ip, record.locate))
+        })
+        .buffer_unordered(MAX_BULK_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+
+    let mut out = BTreeMap::<String, IpLocateResponse>::new();
+    for (raw, ip) in parsed {
+        if is_bogon(ip) {
+            out.insert(raw, IpLocateResponse::bogon(ip));
+        } else if let Some(loc) = resolved.get(&ip) {
+            out.insert(raw, loc.clone());
+        }
+    }
+
+    Json(out).into_response()
+}
+
+async fn iplocate_for_ip(state: &AppState, ip: IpAddr, query: &LookupQuery) -> Response {
+    let (locate, source) = if is_bogon(ip) {
+        state
+            .counters
+            .requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        state.counters.hits_bogon.fetch_add(1, Ordering::Relaxed);
+        (IpLocateResponse::bogon(ip), LookupSource::Bogon)
+    } else {
+        let force_local = is_force_local(query);
+        let force_refresh = query.refresh.unwrap_or(false);
+        let allow_rdap = allow_rdap_for(query);
+        let Some((record, src)) = resolve(state, ip, force_local, force_refresh, allow_rdap).await
+        else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "IP address not found" })),
+            )
+                .into_response();
+        };
+        (record.locate, src)
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HDR_SOURCE.clone(),
+        HeaderValue::from_static(source.as_header_value()),
+    );
+
+    if let Some(cb) = query.callback.as_deref()
+        && is_valid_jsonp_callback(cb)
+        && let Ok(json_str) = serde_json::to_string(&locate)
+    {
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/javascript; charset=utf-8"),
+        );
+        return (StatusCode::OK, headers, format!("/**/{cb}({json_str});")).into_response();
+    }
+
+    (StatusCode::OK, headers, Json(locate)).into_response()
+}
+
+fn is_valid_jsonp_callback(cb: &str) -> bool {
+    let bytes = cb.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' || bytes[0] == b'$';
+    first_ok
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'))
+}
+
+pub async fn resolve(
+    state: &AppState,
+    ip: IpAddr,
+    force_local: bool,
+    force_refresh: bool,
+    allow_rdap: bool,
+) -> Option<(IpRecord, LookupSource)> {
+    state
+        .counters
+        .requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    if is_bogon(ip) {
+        state.counters.hits_bogon.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+
+    let ip_key = ip.to_string();
+
+    if !force_local && state.mode == LookupMode::Hybrid {
+        if !force_refresh
+            && let Some(cache) = state.cache.as_ref()
+            && let Some(cached) = cache.get(&ip_key, state.cache_ttl_secs)
+        {
+            state.counters.hits_cache.fetch_add(1, Ordering::Relaxed);
+            return Some((IpRecord::from_locate(cached, ip), LookupSource::Cache));
+        }
+
+        if let Some(upstream) = state.upstream.as_ref()
+            && let Some(fresh) = upstream.lookup(ip).await
+        {
+            if let Some(cache) = state.cache.as_ref() {
+                cache.put(&ip_key, &fresh);
+            }
+            state.counters.hits_iplocate.fetch_add(1, Ordering::Relaxed);
+            return Some((IpRecord::from_locate(fresh, ip), LookupSource::IpLocate));
+        }
+    }
+
+    if let Some(mut local) = state.mmdb.lookup(ip, &state.enrich) {
+        state.counters.hits_mmdb.fetch_add(1, Ordering::Relaxed);
+        if allow_rdap
+            && local.locate.abuse.is_none()
+            && let Some(rdap) = state.rdap.as_ref()
+        {
+            let net_key = local
+                .locate
+                .asn
+                .as_ref()
+                .and_then(|a| a.route.clone())
+                .unwrap_or_else(|| ip_key.clone());
+
+            let cached_abuse = if !force_refresh {
+                state
+                    .cache
+                    .as_ref()
+                    .and_then(|c| c.get_rdap(&net_key, state.cache_ttl_secs))
+            } else {
+                None
+            };
+
+            if let Some(abuse_opt) = cached_abuse {
+                state
+                    .counters
+                    .hits_rdap_cache
+                    .fetch_add(1, Ordering::Relaxed);
+                local.locate.abuse = abuse_opt;
+            } else {
+                let mut guard = {
+                    let mut map = state.rdap_inflight.lock().expect("rdap_inflight poisoned");
+                    let cell = Arc::clone(
+                        map.entry(net_key.clone())
+                            .or_insert_with(|| Arc::new(OnceCell::new())),
+                    );
+                    RdapInflightGuard {
+                        inflight: &state.rdap_inflight,
+                        key: Some(net_key.clone()),
+                        cell,
+                    }
+                };
+                let mut ran_live = false;
+                let abuse_opt = guard
+                    .cell
+                    .get_or_init(|| async {
+                        ran_live = true;
+                        let res = rdap.lookup_abuse(ip, local.rir).await;
+                        if let Some(cache) = state.cache.as_ref() {
+                            cache.put_rdap(&net_key, &res);
+                        }
+                        res
+                    })
+                    .await
+                    .clone();
+                if let Ok(mut map) = state.rdap_inflight.lock()
+                    && map
+                        .get(&net_key)
+                        .is_some_and(|c| Arc::ptr_eq(c, &guard.cell))
+                {
+                    map.remove(&net_key);
+                }
+                guard.key = None;
+                if ran_live {
+                    state
+                        .counters
+                        .hits_rdap_live
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    state
+                        .counters
+                        .hits_rdap_cache
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                local.locate.abuse = abuse_opt;
+            }
+        }
+        return Some((local, LookupSource::Mmdb));
+    }
+
+    None
+}
+
+fn is_force_local(query: &LookupQuery) -> bool {
+    query
+        .source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("mmdb"))
+}
+
+fn allow_rdap_for(query: &LookupQuery) -> bool {
+    if query.rdap == Some(false) {
+        return false;
+    }
+    !query
+        .source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("mmdb"))
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.split(',') {
+            if let Some(ip) = parse_ip(part) {
+                return Some(ip);
+            }
+        }
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Some(ip) = parse_ip(real_ip)
+    {
+        return Some(ip);
+    }
+    peer.map(|ip| ip.to_canonical())
+}
+
+fn set_opt_hdr(headers: &mut HeaderMap, name: &'static str, value: Option<&str>) {
+    let Some(val) = value else {
+        return;
+    };
+    if val.is_empty() {
+        return;
+    }
+    if let Ok(hv) = HeaderValue::from_str(val) {
+        headers.insert(HeaderName::from_static(name), hv);
+    }
+}
+
+struct RdapInflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, Arc<OnceCell<Option<AbuseInfo>>>>>,
+    key: Option<String>,
+    cell: Arc<OnceCell<Option<AbuseInfo>>>,
+}
+
+impl Drop for RdapInflightGuard<'_> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        if let Ok(mut map) = self.inflight.lock()
+            && map.get(&key).is_some_and(|c| Arc::ptr_eq(c, &self.cell))
+            && Arc::strong_count(&self.cell) <= 2
+        {
+            map.remove(&key);
+        }
+    }
+}
