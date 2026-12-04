@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+use crate::auth::TokenAuth;
 use crate::cache::SqliteCache;
 use crate::enrich::EnrichEngine;
 use crate::mmdb::MmdbEngine;
@@ -48,6 +49,7 @@ pub struct AppState {
     pub mmdb: Arc<MmdbEngine>,
     pub enrich: Arc<EnrichEngine>,
     pub cache: Option<Arc<SqliteCache>>,
+    pub auth: Arc<TokenAuth>,
     pub upstream: Option<Arc<IpLocateClient>>,
     pub rdap: Option<Arc<RdapClient>>,
     pub updater: Option<Arc<Updater>>,
@@ -77,6 +79,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/actuator/health", get(health))
         .route("/health", get(health))
+        .route("/ready", get(health))
         .route("/metrics", get(metrics))
         .route("/actuator/prometheus", get(metrics))
         .route("/stats", get(stats))
@@ -92,9 +95,93 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/{ip}", get(cit_single))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
+            auth_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
             cors_middleware,
         ))
         .with_state(state)
+}
+
+async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS || !state.auth.is_required() {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path();
+    if matches!(
+        path,
+        "/health"
+            | "/actuator/health"
+            | "/ready"
+            | "/ui"
+            | "/favicon.svg"
+            | "/favicon.ico"
+            | "/brand/mark.svg"
+    ) {
+        return next.run(req).await;
+    }
+
+    if path == "/"
+        && !req.headers().contains_key("x-geoip-address")
+        && req
+            .headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"))
+    {
+        return next.run(req).await;
+    }
+
+    if state.auth.is_cit_exempt() {
+        let is_cit_single = path.starts_with('/')
+            && !path[1..].contains('/')
+            && !matches!(path, "/stats" | "/metrics");
+        if path == "/" || is_cit_single {
+            return next.run(req).await;
+        }
+    }
+
+    let token = req
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            req.headers()
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| {
+                    s.strip_prefix("Bearer ")
+                        .or_else(|| s.strip_prefix("bearer "))
+                })
+        })
+        .or_else(|| req.uri().query().and_then(extract_apikey_query));
+
+    if token.is_some_and(|t| state.auth.verify(t)) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized: valid API key required" })),
+        )
+            .into_response()
+    }
+}
+
+fn extract_apikey_query(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        if let Some(val) = pair.strip_prefix("apikey=")
+            && !val.is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
 async fn cors_middleware(
@@ -121,7 +208,7 @@ async fn cors_middleware(
     );
     headers.insert(
         HeaderName::from_static("access-control-allow-headers"),
-        HeaderValue::from_static("Content-Type, X-API-Key, X-Geoip-Address"),
+        HeaderValue::from_static("Content-Type, X-API-Key, Authorization, X-Geoip-Address"),
     );
     headers.insert(
         HeaderName::from_static("access-control-expose-headers"),
@@ -266,6 +353,8 @@ async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
         "enrich": enrich,
         "cache_enabled": state.cache.is_some(),
         "cache_entries": cache_entries,
+        "auth_required": state.auth.is_required(),
+        "api_tokens": state.cache.as_ref().map(|c| c.token_count()),
         "rdap_enabled": state.rdap.is_some(),
         "rdap_cache_entries": rdap_cache_entries,
         "updater": updater,

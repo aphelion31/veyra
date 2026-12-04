@@ -1,0 +1,42 @@
+{
+  "name": "@aphelion31/veyra",
+  "version": "1.1.0",
+  "description": "Veyra — Verify everything behind an address. Client SDK & bunx/npx CLI runner for the self-hosted Veyra IP intelligence engine.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "bin": {
+    "veyra": "./bin/veyra.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "bin/",
+    "src/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "geoip",
+    "ip-geolocation",
+    "iplocate",
+    "rdap",
+    "veyra",
+    "threat-intelligence"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aphelion31/veyra.git",
+    "directory": "sdk/js"
+  },
+  "homepage": "https://github.com/aphelion31/veyra",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

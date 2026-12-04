@@ -253,6 +253,7 @@
   <section id="view-lookup">
     <form id="lookupForm" class="search-form">
       <input type="text" id="ipInput" placeholder="Enter IPv4 or IPv6 (empty = client IP)" autocomplete="off">
+      <input type="password" id="apiKeyInput" placeholder="API key (optional)" autocomplete="off" style="max-width:210px;padding:10px 12px;font:13px var(--mono)">
       <select id="sourceSelect">
         <option value="">auto (configured mode)</option>
         <option value="local">local + cached RDAP</option>
@@ -403,21 +404,28 @@ function renderTab() {
   $('rawOutput').textContent = out;
 }
 
+async function apiFetch(url, opts = {}) {
+  const key = ($('apiKeyInput')?.value || '').trim();
+  const headers = new Headers(opts.headers || {});
+  if (key) headers.set('X-API-Key', key);
+  return fetch(url, { ...opts, headers });
+}
+
 async function runLookup(ip) {
   document.querySelectorAll('.chip').forEach((b) => b.classList.toggle('active', b.dataset.ip === ip));
   const src = $('sourceSelect').value;
   const qs = src ? `?source=${encodeURIComponent(src)}` : '';
   const pathLoc = ip ? `/api/lookup/${encodeURIComponent(ip)}${qs}` : `/api/lookup/${qs}`;
   const t0 = performance.now();
-  const locRes = await fetch(pathLoc);
+  const locRes = await apiFetch(pathLoc);
   const elapsedMs = (performance.now() - t0).toFixed(1);
   const srcHdr = locRes.headers.get('x-veyra-source') || 'n/a';
   lastLocate = await locRes.json();
 
   if (ip) {
     const [citRes, cityRes] = await Promise.all([
-      fetch(`/${encodeURIComponent(ip)}${qs}`),
-      fetch(`/api/lookup/${encodeURIComponent(ip)}/city${qs}`),
+      apiFetch(`/${encodeURIComponent(ip)}${qs}`),
+      apiFetch(`/api/lookup/${encodeURIComponent(ip)}/city${qs}`),
     ]);
     lastCit = citRes.ok ? await citRes.json() : { status: citRes.status };
     lastField = cityRes.ok ? await cityRes.text() : `${cityRes.status} ${cityRes.statusText}`;
@@ -470,7 +478,7 @@ async function runBatch() {
   const ips = $('batchInput').value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
   if (!ips.length) return;
   const t0 = performance.now();
-  const res = await fetch('/api/lookup', {
+  const res = await apiFetch('/api/lookup', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(ips),
@@ -502,7 +510,11 @@ async function runBatch() {
 }
 
 async function loadStats() {
-  const [stRes, metRes] = await Promise.all([fetch('/stats'), fetch('/metrics')]);
+  const [stRes, metRes] = await Promise.all([apiFetch('/stats'), apiFetch('/metrics')]);
+  if (!stRes.ok) {
+    $('engineMeta').textContent = `auth required (${stRes.status}) — enter API key`;
+    return;
+  }
   lastStats = await stRes.json();
   lastMetrics = await metRes.text();
   const u = lastStats.updater || {};
@@ -575,6 +587,12 @@ document.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('c
 $('batchRunBtn').addEventListener('click', runBatch);
 
 initTheme();
+try { $('apiKeyInput').value = localStorage.getItem('veyra-api-key') || ''; } catch {}
+$('apiKeyInput').addEventListener('change', () => {
+  try { localStorage.setItem('veyra-api-key', $('apiKeyInput').value.trim()); } catch {}
+  loadStats();
+  runLookup($('ipInput').value.trim());
+});
 const initIp = new URLSearchParams(location.search).get('ip') ?? '182.8.97.70';
 $('ipInput').value = initIp;
 loadStats();
