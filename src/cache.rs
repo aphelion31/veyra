@@ -7,6 +7,13 @@ use tracing::warn;
 
 use crate::model::{AbuseInfo, IpLocateResponse};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRecord {
+    pub name: String,
+    pub prefix: String,
+    pub created_at: i64,
+}
+
 pub struct SqliteCache {
     conn: Mutex<Connection>,
 }
@@ -33,6 +40,13 @@ impl SqliteCache {
                  net_key TEXT PRIMARY KEY,
                  payload TEXT NOT NULL,
                  fetched_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS api_tokens (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE,
+                 prefix TEXT NOT NULL,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 created_at INTEGER NOT NULL
              );",
         )
         .map_err(|e| format!("init sqlite schema: {e}"))?;
@@ -185,6 +199,79 @@ impl SqliteCache {
                 0
             });
         (ip_pruned, rdap_pruned)
+    }
+
+    pub fn insert_token(&self, name: &str, prefix: &str, token_hash: &str) -> Result<i64, String> {
+        let now = unix_now();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite lock poisoned".to_owned())?;
+        conn.execute(
+            "INSERT INTO api_tokens (name, prefix, token_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![name, prefix, token_hash, now],
+        )
+        .map_err(|e| format!("insert api token '{name}': {e}"))?;
+        Ok(now)
+    }
+
+    pub fn has_token_hash(&self, token_hash: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM api_tokens WHERE token_hash = ?1 LIMIT 1",
+            params![token_hash],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap_or(None)
+        .is_some()
+    }
+
+    pub fn list_tokens(&self) -> Vec<TokenRecord> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) =
+            conn.prepare("SELECT name, prefix, created_at FROM api_tokens ORDER BY id ASC")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(TokenRecord {
+                name: r.get(0)?,
+                prefix: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    pub fn revoke_token(&self, name_or_prefix: &str) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "sqlite lock poisoned".to_owned())?;
+        conn.execute(
+            "DELETE FROM api_tokens WHERE name = ?1 OR prefix = ?1",
+            params![name_or_prefix],
+        )
+        .map_err(|e| format!("revoke api token '{name_or_prefix}': {e}"))
+    }
+
+    pub fn token_count(&self) -> u64 {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM api_tokens", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0)
     }
 }
 

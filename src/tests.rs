@@ -18,6 +18,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
+use crate::auth::{TokenAuth, mint_token, sha256_hex};
 use crate::cache::SqliteCache;
 use crate::enrich::{
     EnrichConfig, EnrichEngine, GeoFeedIndex, Rir, classify_hosting_and_type, merge_u32,
@@ -94,6 +95,7 @@ fn empty_state_with(
         mmdb,
         enrich,
         cache: Some(cache),
+        auth: Arc::new(TokenAuth::disabled()),
         upstream,
         rdap: None,
         updater: None,
@@ -1217,6 +1219,7 @@ async fn cit_routes_and_non_abuse_fields_never_call_rdap() {
         mmdb,
         enrich,
         cache: Some(cache),
+        auth: Arc::new(TokenAuth::disabled()),
         upstream: None,
         rdap: Some(rdap),
         updater: None,
@@ -1278,4 +1281,139 @@ async fn cit_routes_and_non_abuse_fields_never_call_rdap() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(state.counters.hits_rdap_live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn sha256_and_never_expired_sqlite_tokens_work() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(SqliteCache::open(&dir.path().join("tok.sqlite")).unwrap());
+    let (raw, prefix, hash) = mint_token().unwrap();
+    assert!(raw.starts_with("veyra_k_"));
+    assert_eq!(raw.len(), 72);
+    cache
+        .insert_token("circleit-compro", &prefix, &hash)
+        .unwrap();
+
+    let auth = TokenAuth::new(true, false, "", Some(Arc::clone(&cache)));
+    assert!(auth.verify(&raw));
+    assert!(!auth.verify("veyra_k_wrong"));
+    assert_eq!(cache.list_tokens().len(), 1);
+    assert_eq!(cache.revoke_token("circleit-compro").unwrap(), 1);
+    assert!(!auth.verify(&raw));
+}
+
+#[tokio::test]
+async fn api_key_middleware_protects_endpoints_and_allows_health_and_cit_exempt() {
+    let dir = TempDir::new().unwrap();
+    let mmdb = Arc::new(MmdbEngine::open(MmdbConfig::default()));
+    let enrich = Arc::new(EnrichEngine::open(EnrichConfig::default()));
+    let cache = Arc::new(SqliteCache::open(&dir.path().join("auth.sqlite")).unwrap());
+    cache.put("8.8.8.8", &sample_locate("8.8.8.8"));
+    let (raw, prefix, hash) = mint_token().unwrap();
+    cache.insert_token("hrissimagro", &prefix, &hash).unwrap();
+
+    let auth = Arc::new(TokenAuth::new(true, true, "", Some(Arc::clone(&cache))));
+    let state = Arc::new(AppState {
+        mmdb,
+        enrich,
+        cache: Some(cache),
+        auth,
+        upstream: None,
+        rdap: None,
+        updater: None,
+        cors_origin: "*".to_owned(),
+        mode: LookupMode::Hybrid,
+        cache_ttl_secs: 3600,
+        counters: Counters::default(),
+        rdap_inflight: Default::default(),
+    });
+    let app = build_router(state);
+
+    // Health, readiness, UI, and brand assets remain accessible without token
+    for public_path in [
+        "/health",
+        "/ready",
+        "/actuator/health",
+        "/ui",
+        "/brand/mark.svg",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(public_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={public_path}");
+    }
+
+    // Protected IPLocate & stats endpoints reject unauthenticated callers
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/lookup/8.8.8.8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid token works via X-API-Key, Bearer, and ?apikey=
+    for req in [
+        Request::builder()
+            .uri("/api/lookup/8.8.8.8")
+            .header("X-API-Key", raw.as_str())
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri("/api/lookup/8.8.8.8")
+            .header("Authorization", format!("Bearer {raw}"))
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri(format!("/api/lookup/8.8.8.8?apikey={raw}"))
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // AUTH_EXEMPT_CIT_ROUTES=true preserves legacy cit-geoip callers without API key header
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/8.8.8.8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
