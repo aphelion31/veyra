@@ -1,9 +1,15 @@
 [package]
 name = "veyra"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Verify everything behind an address — self-hosted Rust IP geolocation, ASN, GeoFeed, threat & RDAP engine"
 license = "MIT"
+repository = "https://github.com/aphelion31/veyra"
+homepage = "https://github.com/aphelion31/veyra"
+readme = "README.md"
+keywords = ["geoip", "ip-geolocation", "iplocate", "rdap", "axum"]
+categories = ["network-programming", "web-programming::http-server"]
+exclude = ["docs/", "data/", "tools/", "sdk/", "docker/"]
 
 [dependencies]
 axum = "0.8"

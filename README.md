@@ -54,13 +54,33 @@ cargo build --release --locked
 ./target/release/veyra
 ```
 
-Docker runtime (Alpine `3.21` non-root uid `1000`, includes `00:01 UTC+7` daily auto-updater + `128M` memory limit):
+Docker runtime (Orbit-style `docker/axum` + `docker/nginx` non-root uid `1001`, read-only rootfs, daily `00:01 UTC+7` auto-updater):
 
 ```bash
 cp .env.example .env
-mkdir -p ./data && chown -R 1000:1000 ./data
+mkdir -p ./data && chown -R 1001:1001 ./data
 docker compose up -d --build
 ```
+
+## Install & Ecosystem SDKs
+
+| Ecosystem | Command | Notes |
+| --- | --- | --- |
+| **Rust (CLI / Server)** | `cargo install --git https://github.com/aphelion31/veyra --tag v1.1.0` | `cargo install veyra` once `CARGO_REGISTRY_TOKEN` publishes to crates.io |
+| **Docker (GHCR)** | `docker run -p 8080:8080 ghcr.io/aphelion31/veyra:latest` | Multi-arch `linux/amd64` + `linux/arm64` from [`docker/axum/Dockerfile`](docker/axum/Dockerfile) |
+| **Bun / Node (`bunx` + SDK)** | `bunx @aphelion31/veyra` / `bun add @aphelion31/veyra` | Zero-dep JS/TS client + GitHub Release binary runner in [`sdk/js/`](sdk/js/) |
+| **PHP (Composer)** | `composer require aphelion31/veyra` | Zero-dep PSR-4 `curl` client in [`sdk/php/`](sdk/php/) ([`composer.json`](composer.json)) |
+| **Go** | `go get github.com/aphelion31/veyra/sdk/go@v1.1.0` | Typed Go client in [`sdk/go/`](sdk/go/) |
+
+### Never-Expired API Tokens
+
+```bash
+veyra token create circleit-compro     # prints veyra_k_... (SHA-256 hash saved in SQLite WAL)
+veyra token list
+veyra token revoke circleit-compro
+```
+
+Enable auth with `REQUIRE_API_KEY=true` (and optional `AUTH_EXEMPT_CIT_ROUTES=true` so legacy `cit-geoip` `GET /{ip}` callers keep working cleanly alongside token-authenticated `/api/lookup/{ip}` consumers).
 
 <div align="center">
 
@@ -168,18 +188,23 @@ Every lookup response includes `X-Veyra-Source: cache | iplocate | mmdb | bogon`
 | `AUTO_UPDATE_ENABLED` / `AUTO_UPDATE_AT` | `true` / `00:01` | Daily background dataset updater schedule |
 | `AUTO_UPDATE_TZ_OFFSET_HOURS` | `7` | Schedule timezone offset (`UTC+7` = WIB) |
 | `AUTO_UPDATE_ON_BOOT` | `false` | Set `true` for zero-mount container first boot |
+| `REQUIRE_API_KEY` | `false` | Require `X-API-Key` / `Authorization: Bearer` / `?apikey=` on lookup routes |
+| `AUTH_EXEMPT_CIT_ROUTES` | `false` | Exempt legacy `cit-geoip` `GET /{ip}` / `POST /` routes when auth is enabled |
+| `API_KEYS` | unset | Optional comma-separated static keys in addition to SQLite `veyra token` rows |
 | `IP2LOCATION_IPV6` | `false` | Fetch `.IPV6.BIN` instead of IPv4 `DB11.BIN` |
 | `CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` header value |
 
 ## Layout & Contributing
 
 ```text
-src/            Rust engine (axum 0.8, maxminddb, memmap2, rusqlite, flate2, tzf-rs, embedded UI)
+src/            Rust engine (axum 0.8, maxminddb, memmap2, rusqlite, flate2, tzf-rs, SHA-256 auth, UI)
+docker/         Orbit-style multi-stage production builds (docker/axum, docker/nginx)
+sdk/            Multi-ecosystem clients & runners (sdk/js, sdk/php, sdk/go) + composer.json
 assets/brand/   Copperplate Indigo (#4A3B8F) vector mark, light/dark lockups, favicon ICO & PNGs
 tools/          HTTP smoke suite (smoke.sh), oha bench (bench.sh), Playwright screenshots & demo recorder
 scripts/        update-dbs.sh dataset fetcher + VYR-NNN branch/commit hook helpers
 docs/           Git/PR workflow docs, retina screenshots, demo.mp4/demo.webp & star chart
-.github/        CI (fmt/clippy/build/test), Lint PR & daily star-history workflow
+.github/        CI (fmt/clippy/build/test), Lint PR, Release binaries/GHCR & star-history workflow
 ```
 
 Branch & commit conventions match the sister Rust services (`saturn`, `pulsar`, `orbit`, `venus`):

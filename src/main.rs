@@ -1,3 +1,4 @@
+mod auth;
 mod cache;
 mod countries;
 mod enrich;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
+use crate::auth::{TokenAuth, mint_token};
 use crate::cache::SqliteCache;
 use crate::enrich::{EnrichConfig, EnrichEngine};
 use crate::http::{AppState, Counters, LookupMode, build_router};
@@ -27,8 +29,85 @@ use crate::rdap::RdapClient;
 use crate::updater::{Updater, UpdaterConfig, default_feeds, parse_hhmm};
 use crate::upstream::IpLocateClient;
 
+fn run_token_cli(args: &[String]) -> ! {
+    let cache_path = env_path("IPLOCATE_CACHE_DB", Some("./data/cache.sqlite"))
+        .unwrap_or_else(|| PathBuf::from("./data/cache.sqlite"));
+    let cache = SqliteCache::open(&cache_path).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let Some(name) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                eprintln!("usage: veyra token create <name>");
+                std::process::exit(2);
+            };
+            let (raw, prefix, hash) = mint_token().unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            let created_at = cache
+                .insert_token(name, &prefix, &hash)
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                });
+            println!("name:       {name}");
+            println!("prefix:     {prefix}");
+            println!("created_at: {created_at}");
+            println!("expires:    never");
+            println!("token:      {raw}");
+            std::process::exit(0);
+        }
+        Some("list") => {
+            let tokens = cache.list_tokens();
+            if tokens.is_empty() {
+                println!("no tokens stored");
+            } else {
+                println!(
+                    "{:<24} {:<18} {:<12} EXPIRES",
+                    "NAME", "PREFIX", "CREATED_AT"
+                );
+                for t in tokens {
+                    println!("{:<24} {:<18} {:<12} never", t.name, t.prefix, t.created_at);
+                }
+            }
+            std::process::exit(0);
+        }
+        Some("revoke") => {
+            let Some(target) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                eprintln!("usage: veyra token revoke <name|prefix>");
+                std::process::exit(2);
+            };
+            let n = cache.revoke_token(target).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            println!("revoked {n} token(s)");
+            std::process::exit(0);
+        }
+        _ => {
+            eprintln!("usage: veyra token <create <name> | list | revoke <name|prefix>>");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.first().map(String::as_str) == Some("token") {
+        run_token_cli(&cli_args[1..]);
+    }
+    if matches!(cli_args.first().map(String::as_str), Some("-h" | "--help")) {
+        println!(
+            "veyra {} — Verify everything behind an address.\n\nUSAGE:\n  veyra [serve]\n  veyra token create <name>\n  veyra token list\n  veyra token revoke <name|prefix>",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -131,7 +210,11 @@ async fn main() {
         None
     };
 
-    let need_cache = mode == LookupMode::Hybrid || rdap.is_some();
+    let require_api_key = env_bool("REQUIRE_API_KEY", false);
+    let exempt_cit_routes = env_bool("AUTH_EXEMPT_CIT_ROUTES", false);
+    let raw_api_keys = std::env::var("API_KEYS").unwrap_or_default();
+
+    let need_cache = mode == LookupMode::Hybrid || rdap.is_some() || require_api_key;
     let cache = if need_cache {
         let cache_path = env_path("IPLOCATE_CACHE_DB", Some("./data/cache.sqlite"));
         match cache_path {
@@ -141,6 +224,7 @@ async fn main() {
                         path = %path.display(),
                         ip_entries = c.count(),
                         rdap_entries = c.rdap_count(),
+                        tokens = c.token_count(),
                         "SQLite cache ready"
                     );
                     Some(Arc::new(c))
@@ -155,6 +239,12 @@ async fn main() {
     } else {
         None
     };
+    let auth = Arc::new(TokenAuth::new(
+        require_api_key,
+        exempt_cit_routes,
+        &raw_api_keys,
+        cache.clone(),
+    ));
 
     let ttl_days = env_u64("IPLOCATE_CACHE_TTL_DAYS", 30);
     let cache_ttl_secs = ttl_days.saturating_mul(86_400);
@@ -199,6 +289,7 @@ async fn main() {
         mmdb: Arc::clone(&mmdb),
         enrich: Arc::clone(&enrich),
         cache,
+        auth,
         upstream,
         rdap,
         updater,

@@ -1,0 +1,17 @@
+{
+  "name": "aphelion31/veyra",
+  "description": "Veyra — Verify everything behind an address. Zero-dependency PHP client for the self-hosted Veyra IP intelligence engine.",
+  "type": "library",
+  "license": "MIT",
+  "homepage": "https://github.com/aphelion31/veyra",
+  "require": {
+    "php": ">=8.1",
+    "ext-curl": "*",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "Aphelion31\\Veyra\\": "sdk/php/src/"
+    }
+  }
+}
