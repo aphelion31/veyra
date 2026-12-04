@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "1.1.0";
+const VERSION = "1.1.1";
 const REPO = "aphelion31/veyra";
 
 function resolveTarget() {
