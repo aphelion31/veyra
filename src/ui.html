@@ -8,47 +8,47 @@
 <link rel="icon" href="/favicon.ico" sizes="any">
 <style>
   :root {
-    --bg: #fdfbf7;
+    --bg: #faf7f0;
     --panel: #ffffff;
-    --panel-2: #f6f2eb;
-    --line: #e5ddd0;
+    --panel-2: #f5efe4;
+    --line: #e6dfd1;
     --text: #161210;
     --muted: #6b6258;
     --accent: #4a3b8f;
     --accent-soft: rgba(74, 59, 143, 0.10);
     --accent-line: rgba(74, 59, 143, 0.35);
-    --accent-fg: #fdfbf7;
+    --accent-fg: #f5efe4;
     --ok: #15803d;
     --ok-soft: rgba(21, 128, 61, 0.10);
     --warn: #b45309;
     --warn-soft: rgba(180, 83, 9, 0.10);
     --bad: #b91c1c;
     --bad-soft: rgba(185, 28, 28, 0.10);
-    --code-bg: #16141f;
-    --code-text: #e8e5f5;
+    --code-bg: #161210;
+    --code-text: #f5efe4;
     --shadow: 0 1px 2px rgba(22, 18, 16, 0.05);
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   html[data-theme="dark"] {
-    --bg: #0e0f14;
-    --panel: #151722;
-    --panel-2: #1c1f2e;
-    --line: #282c3f;
+    --bg: #120f0e;
+    --panel: #1b1715;
+    --panel-2: #241f1c;
+    --line: #2e2723;
     --text: #f5efe4;
-    --muted: #9b95a6;
-    --accent: #8f82f5;
-    --accent-soft: rgba(143, 130, 245, 0.14);
-    --accent-line: rgba(143, 130, 245, 0.42);
-    --accent-fg: #0e0f14;
+    --muted: #b8aea1;
+    --accent: #a494f9;
+    --accent-soft: rgba(164, 148, 249, 0.14);
+    --accent-line: rgba(164, 148, 249, 0.40);
+    --accent-fg: #120f0e;
     --ok: #34d399;
     --ok-soft: rgba(52, 211, 153, 0.12);
     --warn: #fbbf24;
     --warn-soft: rgba(251, 191, 36, 0.12);
     --bad: #f87171;
     --bad-soft: rgba(248, 113, 113, 0.12);
-    --code-bg: #090a0f;
-    --code-text: #ddd8ee;
+    --code-bg: #0c0a09;
+    --code-text: #f5efe4;
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
   }
   * { box-sizing: border-box; }
@@ -59,6 +59,7 @@
     font-family: var(--sans);
     font-size: 14px;
     line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
   .wrap { max-width: 1120px; margin: 0 auto; padding: 22px 20px 44px; }
   header {
@@ -71,7 +72,7 @@
     border-bottom: 1px solid var(--line);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
-  .brand img { width: 42px; height: 42px; display: block; border-radius: 10px; }
+  .brand img { width: 42px; height: 42px; display: block; }
   h1 { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.15; }
   h1 span { color: var(--accent); }
   .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
