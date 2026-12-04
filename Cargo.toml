@@ -1,0 +1,30 @@
+[package]
+name = "veyra"
+version = "1.0.0"
+edition = "2024"
+description = "Verify everything behind an address — self-hosted Rust IP geolocation, ASN, GeoFeed, threat & RDAP engine"
+license = "MIT"
+
+[dependencies]
+axum = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+maxminddb = { version = "0.24", features = ["mmap"] }
+memmap2 = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tzf-rs = { version = "2", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
