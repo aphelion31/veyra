@@ -200,7 +200,7 @@ Every lookup response includes `X-Veyra-Source: cache | iplocate | mmdb | bogon`
 src/            Rust engine (axum 0.8, maxminddb, memmap2, rusqlite, flate2, tzf-rs, SHA-256 auth, UI)
 docker/         Orbit-style multi-stage production builds (docker/axum, docker/nginx)
 sdk/            Multi-ecosystem clients & runners (sdk/js, sdk/php, sdk/go) + composer.json
-assets/brand/   Copperplate Indigo (#4A3B8F) vector mark, light/dark lockups, favicon ICO & PNGs
+assets/brand/   Modern Minimalist Tech Indigo (#4A3B8F) vector mark, light/dark lockups, favicon ICO & PNGs
 tools/          HTTP smoke suite (smoke.sh), oha bench (bench.sh), Playwright screenshots & demo recorder
 scripts/        update-dbs.sh dataset fetcher + VYR-NNN branch/commit hook helpers
 docs/           Git/PR workflow docs, retina screenshots, demo.mp4/demo.webp & star chart

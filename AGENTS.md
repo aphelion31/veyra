@@ -7,7 +7,7 @@ Self-hosted Rust (`axum`) IP intelligence, geolocation, ASN, RFC 8805 GeoFeed, S
 ## Workspace Layout
 
 - `src/` — Rust engine (`main.rs`, `http.rs`, `mmdb.rs`, `ip2loc.rs`, `enrich.rs`, `rdap.rs`, `cache.rs`, `updater.rs`, `upstream.rs`, `model.rs`, `countries.rs`, `ui.html`, `tests.rs`)
-- `assets/brand/` — Copperplate Indigo (`#4A3B8F`) vector mark, light/dark lockups, favicon ICO & Apple touch icon
+- `assets/brand/` — Modern Minimalist Tech Indigo (`#4A3B8F`) vector mark, light/dark lockups, favicon ICO & Apple touch icon
 - `tools/` — HTTP smoke test (`smoke.sh`), live `oha` benchmark (`bench.sh`), screenshot & demo capture (`capture-screenshots.mjs`, `record-demo.mjs`)
 - `scripts/` — `update-dbs.sh` dataset downloader & `VYR-NNN` git hook/branch scripts
 - `docs/` — Git/PR conventions (`docs/github/`), screenshots (`docs/screenshots/`), demo video (`docs/media/`), and star chart (`docs/images/star-history.svg`)

@@ -100,7 +100,7 @@ try {
   await page.waitForSelector("text=Starlink", { timeout: 10000 });
   await page.waitForTimeout(1050);
 
-  // Scene 4: Switch to Dark Copperplate theme -> Engine & 16 Feeds
+  // Scene 4: Switch to Dark Minimalist theme -> Engine & 16 Feeds
   await page.locator("#themeToggle").click();
   await page.waitForTimeout(450);
   await page.locator('[data-view="engine"]').click();
