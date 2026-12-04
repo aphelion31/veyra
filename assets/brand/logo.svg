@@ -3,33 +3,21 @@
     <clipPath id="sq-veyra-l">
       <path d="M1024.0 512.0 L1023.8 665.3 L1023.0 714.2 L1021.8 749.6 L1020.0 778.3 L1017.8 802.7 L1015.1 824.2 L1011.8 843.3 L1008.0 860.7 L1003.7 876.5 L998.9 891.0 L993.5 904.4 L987.6 916.7 L981.0 928.2 L973.9 938.8 L966.1 948.6 L957.7 957.7 L948.6 966.1 L938.8 973.9 L928.2 981.0 L916.7 987.6 L904.4 993.5 L891.0 998.9 L876.5 1003.7 L860.7 1008.0 L843.3 1011.8 L824.2 1015.1 L802.7 1017.8 L778.3 1020.0 L749.6 1021.8 L714.2 1023.0 L665.3 1023.8 L512.0 1024.0 L358.7 1023.8 L309.8 1023.0 L274.4 1021.8 L245.7 1020.0 L221.3 1017.8 L199.8 1015.1 L180.7 1011.8 L163.3 1008.0 L147.5 1003.7 L133.0 998.9 L119.6 993.5 L107.3 987.6 L95.8 981.0 L85.2 973.9 L75.4 966.1 L66.3 957.7 L57.9 948.6 L50.1 938.8 L43.0 928.2 L36.4 916.7 L30.5 904.4 L25.1 891.0 L20.3 876.5 L16.0 860.7 L12.2 843.3 L8.9 824.2 L6.2 802.7 L4.0 778.3 L2.2 749.6 L1.0 714.2 L0.2 665.3 L0.0 512.0 L0.2 358.7 L1.0 309.8 L2.2 274.4 L4.0 245.7 L6.2 221.3 L8.9 199.8 L12.2 180.7 L16.0 163.3 L20.3 147.5 L25.1 133.0 L30.5 119.6 L36.4 107.3 L43.0 95.8 L50.1 85.2 L57.9 75.4 L66.3 66.3 L75.4 57.9 L85.2 50.1 L95.8 43.0 L107.3 36.4 L119.6 30.5 L133.0 25.1 L147.5 20.3 L163.3 16.0 L180.7 12.2 L199.8 8.9 L221.3 6.2 L245.7 4.0 L274.4 2.2 L309.8 1.0 L358.7 0.2 L512.0 0.0 L665.3 0.2 L714.2 1.0 L749.6 2.2 L778.3 4.0 L802.7 6.2 L824.2 8.9 L843.3 12.2 L860.7 16.0 L876.5 20.3 L891.0 25.1 L904.4 30.5 L916.7 36.4 L928.2 43.0 L938.8 50.1 L948.6 57.9 L957.7 66.3 L966.1 75.4 L973.9 85.2 L981.0 95.8 L987.6 107.3 L993.5 119.6 L998.9 133.0 L1003.7 147.5 L1008.0 163.3 L1011.8 180.7 L1015.1 199.8 L1017.8 221.3 L1020.0 245.7 L1021.8 274.4 L1023.0 309.8 L1023.8 358.7 Z"/>
     </clipPath>
-    <linearGradient id="bg-veyra-l" x1="128" y1="64" x2="896" y2="960" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5646A6"/>
-      <stop offset="52%" stop-color="#4A3B8F"/>
-      <stop offset="100%" stop-color="#251C52"/>
-    </linearGradient>
-    <linearGradient id="arm-right-l" x1="512" y1="680" x2="770" y2="290" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="55%" stop-color="#DCE3FF"/>
-      <stop offset="100%" stop-color="#A5B4FC"/>
-    </linearGradient>
   </defs>
   <g transform="translate(2,2) scale(0.04296875)">
     <g clip-path="url(#sq-veyra-l)">
-      <rect width="1024" height="1024" fill="url(#bg-veyra-l)"/>
-      <g stroke="rgba(224,231,255,0.28)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+      <rect width="1024" height="1024" fill="#4A3B8F"/>
+      <g stroke="#F5EFE4" stroke-opacity="0.34" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
         <path d="M188 264 V212 Q188 188 212 188 H264"/>
         <path d="M760 188 H812 Q836 188 836 212 V264"/>
         <path d="M188 760 V812 Q188 836 212 836 H264"/>
         <path d="M760 836 H812 Q836 836 836 812 V760"/>
       </g>
-      <path d="M512 612 L630 296 H764 L574 756 C561 786 537 800 512 800 V612 Z" fill="url(#arm-right-l)"/>
-      <path d="M260 296 H394 L574 756 C560 786 537 800 512 800 C487 800 464 786 450 756 L260 296 Z" fill="#FFFFFF"/>
-      <circle cx="512" cy="340" r="64" fill="#7DD3FC" fill-opacity="0.22"/>
-      <circle cx="512" cy="340" r="38" fill="#E0F2FE"/>
-      <circle cx="512" cy="340" r="20" fill="#FFFFFF"/>
+      <path d="M512 612 L630 296 H764 L574 756 C561 786 537 800 512 800 V612 Z" fill="#F5EFE4" fill-opacity="0.76"/>
+      <path d="M260 296 H394 L574 756 C560 786 537 800 512 800 C487 800 464 786 450 756 L260 296 Z" fill="#F5EFE4"/>
+      <circle cx="512" cy="340" r="38" fill="#F5EFE4"/>
     </g>
   </g>
-  <text x="54" y="25" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="22" font-weight="800" letter-spacing="-0.6">Vey<tspan fill="#4A3B8F">ra</tspan></text>
-  <text x="55" y="40" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="9" font-weight="700" letter-spacing="1.0">VERIFY EVERYTHING BEHIND AN ADDRESS</text>
+  <text x="54" y="25" fill="#161210" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="22" font-weight="800" letter-spacing="-0.6">Vey<tspan fill="#4A3B8F">ra</tspan></text>
+  <text x="55" y="40" fill="#6B6258" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="9" font-weight="700" letter-spacing="1.0">VERIFY EVERYTHING BEHIND AN ADDRESS</text>
 </svg>
