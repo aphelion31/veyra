@@ -685,11 +685,15 @@ async function runLookup(ip) {
   const elapsedMs = (performance.now() - t0).toFixed(1);
   const srcHdr = locRes.headers.get('x-veyra-source') || 'n/a';
   lastLocate = await locRes.json();
+  const effectiveIp = ip || (lastLocate && lastLocate.ip ? String(lastLocate.ip) : '');
+  if (!ip && effectiveIp) {
+    $('ipInput').value = effectiveIp;
+  }
 
-  if (ip) {
+  if (effectiveIp) {
     const [citRes, cityRes] = await Promise.all([
-      apiFetch(`/${encodeURIComponent(ip)}${qs}`),
-      apiFetch(`/api/lookup/${encodeURIComponent(ip)}/city${qs}`),
+      apiFetch(`/${encodeURIComponent(effectiveIp)}${qs}`),
+      apiFetch(`/api/lookup/${encodeURIComponent(effectiveIp)}/city${qs}`),
     ]);
     lastCit = citRes.ok ? await citRes.json() : { status: citRes.status };
     lastField = cityRes.ok ? await cityRes.text() : `${cityRes.status} ${cityRes.statusText}`;

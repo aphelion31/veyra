@@ -1542,16 +1542,54 @@ fn allow_rdap_for(query: &LookupQuery) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("mmdb"))
 }
 
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ip) = parse_ip(trimmed) {
+        return Some(ip);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return parse_ip(host);
+    }
+    // Strip IPv4 host:port while leaving unbracketed IPv6 intact (which has multiple colons).
+    if trimmed.bytes().filter(|&b| b == b':').count() == 1
+        && let Some((host, _)) = trimmed.split_once(':')
+    {
+        return parse_ip(host);
+    }
+    None
+}
+
 fn extract_client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    for hdr_name in ["cf-connecting-ip", "true-client-ip"] {
+        if let Some(val) = headers.get(hdr_name).and_then(|v| v.to_str().ok())
+            && let Some(ip) = parse_forwarded_ip(val)
+        {
+            return Some(ip);
+        }
+    }
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let mut first_valid: Option<IpAddr> = None;
         for part in xff.split(',') {
-            if let Some(ip) = parse_ip(part) {
-                return Some(ip);
+            if let Some(ip) = parse_forwarded_ip(part) {
+                if !is_bogon(ip) {
+                    return Some(ip);
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(ip);
+                }
             }
+        }
+        if first_valid.is_some() {
+            return first_valid;
         }
     }
     if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
-        && let Some(ip) = parse_ip(real_ip)
+        && let Some(ip) = parse_forwarded_ip(real_ip)
     {
         return Some(ip);
     }
@@ -1587,5 +1625,73 @@ impl Drop for RdapInflightGuard<'_> {
         {
             map.remove(&key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_client_ip_prefers_cloudflare_and_skips_private_hops() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("110.139.29.146"),
+        );
+        h.insert("true-client-ip", HeaderValue::from_static("203.0.113.5"));
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("172.68.211.66, 10.100.20.2"),
+        );
+        h.insert("x-real-ip", HeaderValue::from_static("10.100.20.2"));
+        assert_eq!(
+            extract_client_ip(&h, Some("127.0.0.1".parse().unwrap())),
+            Some("110.139.29.146".parse().unwrap())
+        );
+
+        let mut h_true = HeaderMap::new();
+        h_true.insert("true-client-ip", HeaderValue::from_static("36.80.1.2"));
+        h_true.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("172.71.218.107"),
+        );
+        assert_eq!(
+            extract_client_ip(&h_true, None),
+            Some("36.80.1.2".parse().unwrap())
+        );
+
+        let mut h_xff = HeaderMap::new();
+        h_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 172.18.0.2, 36.80.1.2:443"),
+        );
+        assert_eq!(
+            extract_client_ip(&h_xff, None),
+            Some("36.80.1.2".parse().unwrap())
+        );
+
+        let mut h_v6 = HeaderMap::new();
+        h_v6.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, [2606:4700:4700::1111]:8443"),
+        );
+        assert_eq!(
+            extract_client_ip(&h_v6, None),
+            Some("2606:4700:4700::1111".parse().unwrap())
+        );
+
+        let mut h_real = HeaderMap::new();
+        h_real.insert("x-real-ip", HeaderValue::from_static("8.8.8.8"));
+        assert_eq!(
+            extract_client_ip(&h_real, Some("127.0.0.1".parse().unwrap())),
+            Some("8.8.8.8".parse().unwrap())
+        );
+
+        let h_empty = HeaderMap::new();
+        assert_eq!(
+            extract_client_ip(&h_empty, Some("127.0.0.1".parse().unwrap())),
+            Some("127.0.0.1".parse().unwrap())
+        );
     }
 }
