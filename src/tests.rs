@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
@@ -18,7 +20,10 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
-use crate::auth::{TokenAuth, mint_token, sha256_hex};
+use crate::auth::{
+    OrbitSsoTicket, TokenAuth, mint_token, sha256_hex, sign_orbit_sso_ticket,
+    verify_orbit_sso_ticket,
+};
 use crate::cache::SqliteCache;
 use crate::enrich::{
     EnrichConfig, EnrichEngine, GeoFeedIndex, Rir, classify_hosting_and_type, merge_u32,
@@ -95,7 +100,12 @@ fn empty_state_with(
         mmdb,
         enrich,
         cache: Some(cache),
+        pg: None,
         auth: Arc::new(TokenAuth::disabled()),
+        require_ui_auth: false,
+        orbit_sso_secret: None,
+        orbit_master_url: None,
+        sso_nonces: Default::default(),
         upstream,
         rdap: None,
         updater: None,
@@ -422,7 +432,10 @@ async fn cit_and_iplocate_routes_edge_cases() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(body_json(resp).await, json!({ "status": "UP" }));
+    assert_eq!(
+        body_json(resp).await,
+        json!({ "status": "UP", "version": env!("CARGO_PKG_VERSION") })
+    );
 
     let resp = app
         .clone()
@@ -1219,7 +1232,12 @@ async fn cit_routes_and_non_abuse_fields_never_call_rdap() {
         mmdb,
         enrich,
         cache: Some(cache),
+        pg: None,
         auth: Arc::new(TokenAuth::disabled()),
+        require_ui_auth: false,
+        orbit_sso_secret: None,
+        orbit_master_url: None,
+        sso_nonces: Default::default(),
         upstream: None,
         rdap: Some(rdap),
         updater: None,
@@ -1326,7 +1344,12 @@ async fn api_key_middleware_protects_endpoints_and_allows_health_and_cit_exempt(
         mmdb,
         enrich,
         cache: Some(cache),
+        pg: None,
         auth,
+        require_ui_auth: false,
+        orbit_sso_secret: None,
+        orbit_master_url: None,
+        sso_nonces: Default::default(),
         upstream: None,
         rdap: None,
         updater: None,
@@ -1407,6 +1430,7 @@ async fn api_key_middleware_protects_endpoints_and_allows_health_and_cit_exempt(
 
     // AUTH_EXEMPT_CIT_ROUTES=true preserves legacy cit-geoip callers without API key header
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/8.8.8.8")
@@ -1416,4 +1440,192 @@ async fn api_key_middleware_protects_endpoints_and_allows_health_and_cit_exempt(
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // Requests arriving via external nginx proxy cannot bypass API key via CIT route exemption
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/8.8.8.8")
+                .header("X-Veyra-Proxy", "external")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn orbit_sso_ticket_roundtrip_tamper_expiry_and_replay() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let secret = "shared-sso-test-secret";
+    let claims = OrbitSsoTicket {
+        email: "admin@circleit.dev".to_owned(),
+        name: "Orbit SuperAdmin".to_owned(),
+        role: "superadmin".to_owned(),
+        exp: now + 60,
+        nonce: "nonce-123".to_owned(),
+    };
+    let ticket = sign_orbit_sso_ticket(secret, &claims).unwrap();
+    let nonces = Mutex::new(HashMap::new());
+
+    assert!(verify_orbit_sso_ticket("wrong-secret", &ticket, now, &nonces).is_none());
+    let tampered = format!("{ticket}0");
+    assert!(verify_orbit_sso_ticket(secret, &tampered, now, &nonces).is_none());
+
+    let parsed = verify_orbit_sso_ticket(secret, &ticket, now, &nonces).expect("valid ticket");
+    assert_eq!(parsed.email, "admin@circleit.dev");
+    // Replaying the same nonce must fail
+    assert!(verify_orbit_sso_ticket(secret, &ticket, now, &nonces).is_none());
+
+    let non_sa = sign_orbit_sso_ticket(
+        secret,
+        &OrbitSsoTicket {
+            role: "user".to_owned(),
+            nonce: "nonce-user".to_owned(),
+            ..claims.clone()
+        },
+    )
+    .unwrap();
+    assert!(verify_orbit_sso_ticket(secret, &non_sa, now, &nonces).is_none());
+
+    let expired = sign_orbit_sso_ticket(
+        secret,
+        &OrbitSsoTicket {
+            exp: now - 5,
+            nonce: "nonce-exp".to_owned(),
+            ..claims
+        },
+    )
+    .unwrap();
+    assert!(verify_orbit_sso_ticket(secret, &expired, now, &nonces).is_none());
+}
+
+#[tokio::test]
+async fn ui_auth_redirects_unauthenticated_to_login_and_health_exposes_version() {
+    let dir = TempDir::new().unwrap();
+    let mmdb = Arc::new(MmdbEngine::open(MmdbConfig::default()));
+    let enrich = Arc::new(EnrichEngine::open(EnrichConfig::default()));
+    let cache = Arc::new(SqliteCache::open(&dir.path().join("ui-auth.sqlite")).unwrap());
+    let state = Arc::new(AppState {
+        mmdb,
+        enrich,
+        cache: Some(cache),
+        pg: None,
+        auth: Arc::new(TokenAuth::disabled()),
+        require_ui_auth: true,
+        orbit_sso_secret: Some("sso-proxy-secret".to_owned()),
+        orbit_master_url: None,
+        sso_nonces: Default::default(),
+        upstream: None,
+        rdap: None,
+        updater: None,
+        cors_origin: "*".to_owned(),
+        mode: LookupMode::Local,
+        cache_ttl_secs: 3600,
+        counters: Counters::default(),
+        rdap_inflight: Default::default(),
+    });
+    let app = build_router(state);
+
+    let ui_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/ui").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        ui_resp.headers().get("location").unwrap().to_str().unwrap(),
+        "/login"
+    );
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ticket = sign_orbit_sso_ticket(
+        "sso-proxy-secret",
+        &OrbitSsoTicket {
+            email: "admin@circleit.dev".to_owned(),
+            name: "Orbit Admin".to_owned(),
+            role: "superadmin".to_owned(),
+            exp: now + 60,
+            nonce: "proxy-nonce-1".to_owned(),
+        },
+    )
+    .unwrap();
+
+    // Internal Orbit reverse proxy header unlocks /ui and /api/auth/me
+    let sso_ui = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header("X-Orbit-SuperAdmin", ticket.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sso_ui.status(), StatusCode::OK);
+
+    let sso_me = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header("X-Orbit-SuperAdmin", ticket.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sso_me.status(), StatusCode::OK);
+    let me_json = body_json(sso_me).await;
+    assert_eq!(me_json["role"], "superadmin");
+    assert_eq!(me_json["email"], "admin@circleit.dev");
+
+    // External proxy requests MUST ignore X-Orbit-SuperAdmin header
+    let blocked_ui = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui")
+                .header("X-Veyra-Proxy", "external")
+                .header("X-Orbit-SuperAdmin", ticket.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_ui.status(), StatusCode::SEE_OTHER);
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+
+    let health_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let h = body_json(health_resp).await;
+    assert_eq!(h["status"], "UP");
+    assert_eq!(h["version"], env!("CARGO_PKG_VERSION"));
 }
