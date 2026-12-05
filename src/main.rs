@@ -6,6 +6,7 @@ mod http;
 mod ip2loc;
 mod mmdb;
 mod model;
+mod pg_store;
 mod rdap;
 mod updater;
 mod upstream;
@@ -25,9 +26,128 @@ use crate::cache::SqliteCache;
 use crate::enrich::{EnrichConfig, EnrichEngine};
 use crate::http::{AppState, Counters, LookupMode, build_router};
 use crate::mmdb::{MmdbConfig, MmdbEngine};
+use crate::pg_store::{PgStore, UserSelector};
 use crate::rdap::RdapClient;
 use crate::updater::{Updater, UpdaterConfig, default_feeds, parse_hhmm};
 use crate::upstream::IpLocateClient;
+
+async fn run_user_cli(args: &[String]) -> ! {
+    let Ok(db_url) = std::env::var("DATABASE_URL")
+        .map(|s| s.trim().to_owned())
+        .and_then(|s| {
+            if s.is_empty() {
+                Err(std::env::VarError::NotPresent)
+            } else {
+                Ok(s)
+            }
+        })
+    else {
+        eprintln!("error: DATABASE_URL must be set to manage external Veyra users");
+        std::process::exit(2);
+    };
+    let pg = PgStore::connect(&db_url).await.unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
+    match args.first().map(String::as_str) {
+        Some("create") => {
+            let Some(email) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                eprintln!("usage: veyra user create <email> <password> [--name <name>] [--admin]");
+                std::process::exit(2);
+            };
+            let Some(password) = args.get(2).filter(|s| !s.is_empty()) else {
+                eprintln!("usage: veyra user create <email> <password> [--name <name>] [--admin]");
+                std::process::exit(2);
+            };
+            let mut name = email.split('@').next().unwrap_or("Veyra User").to_owned();
+            let mut role = "user";
+            let mut can_tokens = true;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" if i + 1 < args.len() => {
+                        name = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--admin" => {
+                        role = "admin";
+                        i += 1;
+                    }
+                    "--no-tokens" => {
+                        can_tokens = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match pg
+                .create_user(email, &name, password, role, can_tokens, Some("cli"))
+                .await
+            {
+                Ok(u) => {
+                    println!(
+                        "created user id={} email={} role={} can_create_tokens={}",
+                        u.id, u.email, u.role, u.can_create_tokens
+                    );
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("list") => match pg.list_users().await {
+            Ok(users) => {
+                if users.is_empty() {
+                    println!("no external users registered");
+                } else {
+                    println!(
+                        "{:<6} {:<30} {:<8} {:<7} ACTIVE",
+                        "ID", "EMAIL", "ROLE", "TOKENS"
+                    );
+                    for u in users {
+                        println!(
+                            "{:<6} {:<30} {:<8} {:<7} {}",
+                            u.id, u.email, u.role, u.can_create_tokens, u.is_active
+                        );
+                    }
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some("delete") => {
+            let Some(email) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                eprintln!("usage: veyra user delete <email>");
+                std::process::exit(2);
+            };
+            match pg.delete_user(UserSelector::Email(email)).await {
+                Ok(true) => {
+                    println!("deleted user {email}");
+                    std::process::exit(0);
+                }
+                Ok(false) => {
+                    eprintln!("user not found: {email}");
+                    std::process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            eprintln!(
+                "usage: veyra user <create <email> <password> [--name N] [--admin] | list | delete <email>>"
+            );
+            std::process::exit(2);
+        }
+    }
+}
 
 fn run_token_cli(args: &[String]) -> ! {
     let cache_path = env_path("IPLOCATE_CACHE_DB", Some("./data/cache.sqlite"))
@@ -100,9 +220,12 @@ async fn main() {
     if cli_args.first().map(String::as_str) == Some("token") {
         run_token_cli(&cli_args[1..]);
     }
+    if cli_args.first().map(String::as_str) == Some("user") {
+        run_user_cli(&cli_args[1..]).await;
+    }
     if matches!(cli_args.first().map(String::as_str), Some("-h" | "--help")) {
         println!(
-            "veyra {} — Verify everything behind an address.\n\nUSAGE:\n  veyra [serve]\n  veyra token create <name>\n  veyra token list\n  veyra token revoke <name|prefix>",
+            "veyra {} — Verify everything behind an address.\n\nUSAGE:\n  veyra [serve]\n  veyra token <create <name> | list | revoke <name|prefix>>\n  veyra user <create <email> <password> [--name N] [--admin] | list | delete <email>>",
             env!("CARGO_PKG_VERSION")
         );
         return;
@@ -239,12 +362,42 @@ async fn main() {
     } else {
         None
     };
+    let pg = match opt_env("DATABASE_URL") {
+        Some(db_url) => match PgStore::connect(&db_url).await {
+            Ok(store) => {
+                info!("connected to veyra postgres store");
+                Some(Arc::new(store))
+            }
+            Err(err) => {
+                error!(error = %err, "failed to connect to veyra postgres store");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
+    let require_ui_auth = env_bool("REQUIRE_UI_AUTH", pg.is_some());
+    let orbit_sso_secret = opt_env("ORBIT_SSO_SECRET");
+    let orbit_master_url = opt_env("ORBIT_MASTER_URL");
+
     let auth = Arc::new(TokenAuth::new(
         require_api_key,
         exempt_cit_routes,
         &raw_api_keys,
         cache.clone(),
     ));
+    if let Some(pg_store) = pg.as_ref() {
+        match pg_store.load_active_token_hashes().await {
+            Ok(hashes) => {
+                info!(
+                    pg_tokens = hashes.len(),
+                    "loaded active postgres API tokens"
+                );
+                auth.reload_pg_hashes(hashes);
+            }
+            Err(err) => warn!(error = %err, "failed to load active postgres API tokens"),
+        }
+    }
 
     let ttl_days = env_u64("IPLOCATE_CACHE_TTL_DAYS", 30);
     let cache_ttl_secs = ttl_days.saturating_mul(86_400);
@@ -289,7 +442,12 @@ async fn main() {
         mmdb: Arc::clone(&mmdb),
         enrich: Arc::clone(&enrich),
         cache,
+        pg,
         auth,
+        require_ui_auth,
+        orbit_sso_secret,
+        orbit_master_url,
+        sso_nonces: Default::default(),
         upstream,
         rdap,
         updater,
@@ -364,6 +522,13 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("shutting down veyra");
+}
+
+fn opt_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 fn env_or(key: &str, default: &str) -> String {

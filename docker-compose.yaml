@@ -1,9 +1,35 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    init: true
+    mem_limit: 192m
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-veyra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-db_veyra}
+    volumes:
+      - veyra_pgdata:/var/lib/postgresql/data
+    networks:
+      - veyra-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-veyra} -d ${POSTGRES_DB:-db_veyra}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   axum:
     build:
       context: .
       dockerfile: docker/axum/Dockerfile
-    image: veyra-axum:${VEYRA_VERSION:-1.4.1}
+    image: veyra-axum:${VEYRA_VERSION:-1.5.0}
     pull_policy: build
     restart: unless-stopped
     init: true
@@ -13,9 +39,12 @@ services:
       - /home/circleit:rw,noexec,nosuid,size=16m,uid=1001,gid=1001,mode=700
     cap_drop: [ALL]
     pids_limit: 128
-    mem_limit: 192m
+    mem_limit: 256m
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       - veyra-network
     environment:
@@ -46,7 +75,11 @@ services:
       IPLOCATE_MIN_REMAINING: "${IPLOCATE_MIN_REMAINING:-50}"
       REQUIRE_API_KEY: "${REQUIRE_API_KEY:-false}"
       AUTH_EXEMPT_CIT_ROUTES: "${AUTH_EXEMPT_CIT_ROUTES:-false}"
+      REQUIRE_UI_AUTH: "${REQUIRE_UI_AUTH:-true}"
       API_KEYS: "${API_KEYS:-}"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-veyra}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-db_veyra}"
+      ORBIT_SSO_SECRET: "${ORBIT_SSO_SECRET:-}"
+      ORBIT_MASTER_URL: "${ORBIT_MASTER_URL:-}"
       RDAP_ENABLED: "${RDAP_ENABLED:-true}"
       RDAP_TIMEOUT_MS: "${RDAP_TIMEOUT_MS:-2500}"
       AUTO_UPDATE_ENABLED: "${AUTO_UPDATE_ENABLED:-true}"
@@ -74,7 +107,7 @@ services:
     build:
       context: .
       dockerfile: docker/nginx/Dockerfile
-    image: veyra-nginx:${VEYRA_VERSION:-1.4.1}
+    image: veyra-nginx:${VEYRA_VERSION:-1.5.0}
     pull_policy: build
     restart: unless-stopped
     init: true
@@ -104,6 +137,9 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  veyra_pgdata:
 
 networks:
   veyra-network:

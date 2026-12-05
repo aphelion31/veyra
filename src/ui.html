@@ -227,6 +227,38 @@
   .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
   .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
   .kpi .val { font: 700 18px var(--mono); margin-top: 4px; color: var(--text); }
+  .btn.sm { padding: 5px 10px; font-size: 12px; }
+  .btn.danger { border-color: rgba(185, 28, 28, 0.45); color: var(--bad); background: var(--bad-soft); }
+  .token-reveal {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(21, 128, 61, 0.4);
+    background: var(--ok-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .token-reveal code { font: 600 12px var(--mono); word-break: break-all; color: var(--text); }
+  .inline-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .inline-form input[type="text"], .inline-form input[type="email"], .inline-form input[type="password"] {
+    flex: 1;
+    min-width: 170px;
+    padding: 9px 11px;
+    font: 13px var(--sans);
+  }
+  .chk-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); padding: 4px 8px; }
+  a.meta-link {
+    text-decoration: none;
+    color: var(--accent);
+    border: 1px solid var(--accent-line);
+    background: var(--accent-soft);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font: 600 12px var(--sans);
+  }
 </style>
 </head>
 <body>
@@ -241,7 +273,10 @@
     </div>
     <div class="hdr-right">
       <div class="meta-pill" id="engineMeta">loading engine...</div>
+      <div class="meta-pill hidden" id="userPill"></div>
+      <a class="meta-link hidden" id="orbitBackLink" href="#">← Orbit</a>
       <button type="button" class="theme-btn" id="themeToggle" data-theme-toggle>Dark theme</button>
+      <button type="button" class="theme-btn hidden" id="logoutBtn">Sign out</button>
     </div>
   </header>
 
@@ -249,6 +284,8 @@
     <button type="button" class="tab-btn active" data-view="lookup">Lookup Inspector</button>
     <button type="button" class="tab-btn" data-view="batch">Batch Lookup (POST /api/lookup)</button>
     <button type="button" class="tab-btn" data-view="engine">Engine &amp; 16 Feeds</button>
+    <button type="button" class="tab-btn hidden" id="tabTokens" data-view="tokens">API Tokens</button>
+    <button type="button" class="tab-btn hidden" id="tabUsers" data-view="users">External Users</button>
   </nav>
 
   <section id="view-lookup">
@@ -350,6 +387,74 @@
       </div>
     </div>
   </section>
+
+  <section id="view-tokens" class="hidden">
+    <div class="card" style="margin-top:16px">
+      <h2>API Tokens (Never-expired Bearer / X-API-Key)</h2>
+      <form id="tokenCreateForm" class="inline-form">
+        <input type="text" id="tokenNameInput" required placeholder="Token name (e.g. orbit-prod, sijejak)">
+        <button type="submit" class="btn primary">Generate Token</button>
+      </form>
+      <div id="tokenReveal" class="token-reveal hidden">
+        <div>
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--ok);">Copy token now — only shown once</div>
+          <code id="tokenRevealCode"></code>
+        </div>
+        <button type="button" class="btn sm" id="tokenCopyBtn">Copy</button>
+      </div>
+      <div id="tokenStatus" class="status-strip"></div>
+      <div style="overflow:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Prefix</th>
+              <th>Created By</th>
+              <th>Created</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="tokensBody">
+            <tr><td colspan="5" class="k">Loading tokens...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-users" class="hidden">
+    <div class="card" style="margin-top:16px">
+      <h2>External Veyra Users (PostgreSQL)</h2>
+      <form id="userCreateForm" class="inline-form">
+        <input type="text" id="newUserName" required placeholder="Full name">
+        <input type="email" id="newUserEmail" required placeholder="user@external.com">
+        <input type="password" id="newUserPassword" required minlength="6" placeholder="Password (min 6)">
+        <select id="newUserRole">
+          <option value="user">user</option>
+          <option value="admin">admin</option>
+        </select>
+        <label class="chk-lbl"><input type="checkbox" id="newUserCanTokens" checked> Allow API tokens</label>
+        <button type="submit" class="btn primary">Create User</button>
+      </form>
+      <div id="userStatus" class="status-strip"></div>
+      <div style="overflow:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>Role</th>
+              <th>API Tokens</th>
+              <th>Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="usersBody">
+            <tr><td colspan="5" class="k">Loading users...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
 </div>
 
 <script>
@@ -391,8 +496,10 @@ function initTheme() {
 
 function switchView(view) {
   document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
-  ['lookup', 'batch', 'engine'].forEach((v) => $(`view-${v}`).classList.toggle('hidden', v !== view));
+  ['lookup', 'batch', 'engine', 'tokens', 'users'].forEach((v) => $(`view-${v}`).classList.toggle('hidden', v !== view));
   if (view === 'engine') loadStats();
+  if (view === 'tokens') loadTokens();
+  if (view === 'users') loadUsers();
 }
 
 function renderTab() {
@@ -409,7 +516,163 @@ async function apiFetch(url, opts = {}) {
   const key = ($('apiKeyInput')?.value || '').trim();
   const headers = new Headers(opts.headers || {});
   if (key) headers.set('X-API-Key', key);
-  return fetch(url, { ...opts, headers });
+  return fetch(url, { ...opts, headers, credentials: 'include' });
+}
+
+let currentMe = null;
+
+async function loadMe() {
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' });
+    if (!res.ok) return;
+    const me = await res.json();
+    currentMe = me;
+    const pill = $('userPill');
+    if (pill && me.email) {
+      pill.textContent = `${me.email} (${me.role})`;
+      pill.classList.remove('hidden');
+    }
+    const back = $('orbitBackLink');
+    if (back && me.source === 'orbit_sso' && me.orbit_master_url) {
+      back.href = me.orbit_master_url;
+      back.classList.remove('hidden');
+    }
+    if ($('logoutBtn')) $('logoutBtn').classList.remove('hidden');
+    if ($('tabTokens') && me.can_manage_tokens) $('tabTokens').classList.remove('hidden');
+    if ($('tabUsers') && me.is_admin) $('tabUsers').classList.remove('hidden');
+  } catch {}
+}
+
+function fmtDate(ts) {
+  if (!ts) return '—';
+  try { return new Date(ts * 1000).toISOString().slice(0, 16).replace('T', ' '); } catch { return String(ts); }
+}
+
+async function loadTokens() {
+  const body = $('tokensBody');
+  const res = await fetch('/api/tokens', { credentials: 'include', cache: 'no-store' });
+  if (!res.ok) {
+    $('tokenStatus').textContent = `Failed loading tokens (${res.status})`;
+    return;
+  }
+  const data = await res.json();
+  const list = data.tokens || [];
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="5" class="k">No API tokens yet.</td></tr>';
+    return;
+  }
+  body.innerHTML = '';
+  list.forEach((t) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><strong>${escHtml(t.name)}</strong></td><td class="mono">${escHtml(t.prefix)}...</td><td class="mono">${escHtml(t.created_by)}</td><td class="mono">${escHtml(fmtDate(t.created_at))}</td><td></td>`;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn sm danger';
+    btn.textContent = 'Revoke';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      const r = await fetch(`/api/tokens/${t.id}`, { method: 'DELETE', credentials: 'include' });
+      if (r.ok) {
+        $('tokenStatus').textContent = `Revoked token ${t.name}`;
+        loadTokens();
+      } else {
+        btn.disabled = false;
+        $('tokenStatus').textContent = `Failed to revoke (${r.status})`;
+      }
+    });
+    tr.lastElementChild.appendChild(btn);
+    body.appendChild(tr);
+  });
+}
+
+async function loadUsers() {
+  const body = $('usersBody');
+  const res = await fetch('/api/users', { credentials: 'include', cache: 'no-store' });
+  if (!res.ok) {
+    $('userStatus').textContent = `Failed loading users (${res.status})`;
+    return;
+  }
+  const data = await res.json();
+  const list = data.users || [];
+  if (!list.length) {
+    body.innerHTML = '<tr><td colspan="5" class="k">No external users registered yet.</td></tr>';
+    return;
+  }
+  body.innerHTML = '';
+  list.forEach((u) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><div><strong>${escHtml(u.name)}</strong></div><div class="mono" style="color:var(--muted)">${escHtml(u.email)}</div></td><td><span class="flag ${u.role === 'admin' ? 'info' : ''}">${escHtml(u.role)}</span></td><td></td><td></td><td></td>`;
+
+    const tokBtn = document.createElement('button');
+    tokBtn.type = 'button';
+    tokBtn.className = 'btn sm';
+    tokBtn.textContent = u.can_create_tokens ? 'Allowed' : 'Disabled';
+    tokBtn.addEventListener('click', async () => {
+      tokBtn.disabled = true;
+      await fetch(`/api/users/${u.id}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ can_create_tokens: !u.can_create_tokens })
+      });
+      loadUsers();
+    });
+    tr.children[2].appendChild(tokBtn);
+
+    const actBtn = document.createElement('button');
+    actBtn.type = 'button';
+    actBtn.className = `btn sm ${u.is_active ? '' : 'danger'}`;
+    actBtn.textContent = u.is_active ? 'Active' : 'Suspended';
+    actBtn.addEventListener('click', async () => {
+      actBtn.disabled = true;
+      await fetch(`/api/users/${u.id}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_active: !u.is_active })
+      });
+      loadUsers();
+    });
+    tr.children[3].appendChild(actBtn);
+
+    const actWrap = document.createElement('div');
+    actWrap.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
+    const pwBtn = document.createElement('button');
+    pwBtn.type = 'button';
+    pwBtn.className = 'btn sm';
+    pwBtn.textContent = 'Reset PW';
+    pwBtn.addEventListener('click', async () => {
+      const nextPw = prompt(`New password for ${u.email} (min 6 chars):`);
+      if (!nextPw) return;
+      const r = await fetch(`/api/users/${u.id}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: nextPw })
+      });
+      const d = await r.json().catch(() => ({}));
+      $('userStatus').textContent = r.ok ? `Password updated for ${u.email}` : (d.error || 'Failed updating password');
+    });
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn sm danger';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', async () => {
+      if (!confirm(`Delete external user ${u.email}?`)) return;
+      delBtn.disabled = true;
+      const r = await fetch(`/api/users/${u.id}`, { method: 'DELETE', credentials: 'include' });
+      if (r.ok) {
+        $('userStatus').textContent = `Deleted ${u.email}`;
+        loadUsers();
+      } else {
+        delBtn.disabled = false;
+      }
+    });
+    actWrap.appendChild(pwBtn);
+    actWrap.appendChild(delBtn);
+    tr.children[4].appendChild(actWrap);
+    body.appendChild(tr);
+  });
 }
 
 async function runLookup(ip) {
@@ -586,6 +849,61 @@ document.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('c
   renderTab();
 }));
 $('batchRunBtn').addEventListener('click', runBatch);
+$('logoutBtn')?.addEventListener('click', async () => {
+  await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+  window.location.assign('/login');
+});
+$('tokenCopyBtn')?.addEventListener('click', () => {
+  const txt = $('tokenRevealCode')?.textContent || '';
+  if (txt && navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+});
+$('tokenCreateForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const name = $('tokenNameInput').value.trim();
+  if (!name) return;
+  const r = await fetch('/api/tokens', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $('tokenStatus').textContent = d.error || 'Failed to generate token';
+    return;
+  }
+  $('tokenNameInput').value = '';
+  $('tokenRevealCode').textContent = d.token || '';
+  $('tokenReveal').classList.remove('hidden');
+  $('tokenStatus').textContent = `Created token ${d.record?.name || name}`;
+  loadTokens();
+});
+$('userCreateForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const payload = {
+    name: $('newUserName').value.trim(),
+    email: $('newUserEmail').value.trim(),
+    password: $('newUserPassword').value,
+    role: $('newUserRole').value,
+    can_create_tokens: Boolean($('newUserCanTokens').checked)
+  };
+  const r = await fetch('/api/users', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $('userStatus').textContent = d.error || 'Failed to create user';
+    return;
+  }
+  $('newUserName').value = '';
+  $('newUserEmail').value = '';
+  $('newUserPassword').value = '';
+  $('userStatus').textContent = `Created external user ${d.user?.email || payload.email}`;
+  loadUsers();
+});
 
 initTheme();
 try { $('apiKeyInput').value = localStorage.getItem('veyra-api-key') || ''; } catch {}
@@ -596,6 +914,7 @@ $('apiKeyInput').addEventListener('change', () => {
 });
 const initIp = new URLSearchParams(location.search).get('ip') ?? '182.8.97.70';
 $('ipInput').value = initIp;
+loadMe();
 loadStats();
 runLookup(initIp);
 </script>
