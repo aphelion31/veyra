@@ -1636,3 +1636,10 @@ async fn ui_auth_redirects_unauthenticated_to_login_and_health_exposes_version()
     assert_eq!(h["status"], "UP");
     assert_eq!(h["version"], env!("CARGO_PKG_VERSION"));
 }
+
+#[test]
+fn ui_header_omits_redundant_orbit_back_button() {
+    let html = include_str!("ui.html");
+    assert!(!html.contains("orbitBackLink"));
+    assert!(!html.contains("← Orbit"));
+}
