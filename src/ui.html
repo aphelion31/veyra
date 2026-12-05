@@ -250,15 +250,6 @@
     font: 13px var(--sans);
   }
   .chk-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); padding: 4px 8px; }
-  a.meta-link {
-    text-decoration: none;
-    color: var(--accent);
-    border: 1px solid var(--accent-line);
-    background: var(--accent-soft);
-    border-radius: 999px;
-    padding: 5px 11px;
-    font: 600 12px var(--sans);
-  }
 </style>
 </head>
 <body>
@@ -274,7 +265,6 @@
     <div class="hdr-right">
       <div class="meta-pill" id="engineMeta">loading engine...</div>
       <div class="meta-pill hidden" id="userPill"></div>
-      <a class="meta-link hidden" id="orbitBackLink" href="#">← Orbit</a>
       <button type="button" class="theme-btn" id="themeToggle" data-theme-toggle>Dark theme</button>
       <button type="button" class="theme-btn hidden" id="logoutBtn">Sign out</button>
     </div>
@@ -531,11 +521,6 @@ async function loadMe() {
     if (pill && me.email) {
       pill.textContent = `${me.email} (${me.role})`;
       pill.classList.remove('hidden');
-    }
-    const back = $('orbitBackLink');
-    if (back && me.source === 'orbit_sso' && me.orbit_master_url) {
-      back.href = me.orbit_master_url;
-      back.classList.remove('hidden');
     }
     if ($('logoutBtn')) $('logoutBtn').classList.remove('hidden');
     if ($('tabTokens') && me.can_manage_tokens) $('tabTokens').classList.remove('hidden');
