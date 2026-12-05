@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde::{Deserialize, Serialize};
 
 use crate::cache::SqliteCache;
 
@@ -6,6 +9,7 @@ pub struct TokenAuth {
     require_api_key: bool,
     exempt_cit_routes: bool,
     env_hashes: Vec<String>,
+    pg_hashes: RwLock<HashSet<String>>,
     cache: Option<Arc<SqliteCache>>,
 }
 
@@ -16,6 +20,7 @@ impl TokenAuth {
             require_api_key: false,
             exempt_cit_routes: false,
             env_hashes: Vec::new(),
+            pg_hashes: RwLock::new(HashSet::new()),
             cache: None,
         }
     }
@@ -36,7 +41,23 @@ impl TokenAuth {
             require_api_key,
             exempt_cit_routes,
             env_hashes,
+            pg_hashes: RwLock::new(HashSet::new()),
             cache,
+        }
+    }
+
+    pub fn reload_pg_hashes<I>(&self, hashes: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        if let Ok(mut guard) = self.pg_hashes.write() {
+            *guard = hashes.into_iter().collect();
+        }
+    }
+
+    pub fn add_pg_hash(&self, hash: String) {
+        if let Ok(mut guard) = self.pg_hashes.write() {
+            guard.insert(hash);
         }
     }
 
@@ -60,6 +81,11 @@ impl TokenAuth {
         if self.env_hashes.iter().any(|h| ct_eq(h, &digest)) {
             return true;
         }
+        if let Ok(guard) = self.pg_hashes.read()
+            && guard.contains(&digest)
+        {
+            return true;
+        }
         self.cache
             .as_ref()
             .is_some_and(|c| c.has_token_hash(&digest))
@@ -77,8 +103,74 @@ pub fn mint_token() -> Result<(String, String, String), String> {
     Ok((raw, prefix, hash))
 }
 
+pub fn mint_session_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fill_random(&mut bytes)?;
+    Ok(format!("vs_{}", encode_hex(&bytes)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrbitSsoTicket {
+    pub email: String,
+    pub name: String,
+    pub role: String,
+    pub exp: i64,
+    pub nonce: String,
+}
+
+pub fn verify_orbit_sso_ticket_stateless(
+    secret: &str,
+    raw_ticket: &str,
+    now_unix: i64,
+) -> Option<OrbitSsoTicket> {
+    let (payload_b64, sig_hex) = raw_ticket.trim().split_once('.')?;
+    if payload_b64.is_empty() || sig_hex.len() != 64 {
+        return None;
+    }
+    let expected = hmac_sha256_hex(secret.as_bytes(), payload_b64.as_bytes());
+    if !ct_eq(&expected, &sig_hex.to_ascii_lowercase()) {
+        return None;
+    }
+    let payload_bytes = b64url_decode(payload_b64)?;
+    let claims: OrbitSsoTicket = serde_json::from_slice(&payload_bytes).ok()?;
+    if claims.exp < now_unix || claims.exp > now_unix + 300 {
+        return None;
+    }
+    if claims.role != "superadmin"
+        || claims.email.trim().is_empty()
+        || claims.nonce.trim().is_empty()
+    {
+        return None;
+    }
+    Some(claims)
+}
+
+pub fn verify_orbit_sso_ticket(
+    secret: &str,
+    raw_ticket: &str,
+    now_unix: i64,
+    used_nonces: &Mutex<HashMap<String, i64>>,
+) -> Option<OrbitSsoTicket> {
+    let claims = verify_orbit_sso_ticket_stateless(secret, raw_ticket, now_unix)?;
+    let mut guard = used_nonces.lock().ok()?;
+    guard.retain(|_, &mut exp| exp >= now_unix);
+    if guard.contains_key(&claims.nonce) {
+        return None;
+    }
+    guard.insert(claims.nonce.clone(), claims.exp);
+    Some(claims)
+}
+
+#[cfg(test)]
+pub fn sign_orbit_sso_ticket(secret: &str, claims: &OrbitSsoTicket) -> Result<String, String> {
+    let json = serde_json::to_vec(claims).map_err(|e| e.to_string())?;
+    let payload_b64 = b64url_encode(&json);
+    let sig = hmac_sha256_hex(secret.as_bytes(), payload_b64.as_bytes());
+    Ok(format!("{payload_b64}.{sig}"))
+}
+
 #[cfg(unix)]
-fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), String> {
     use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom")
         .map_err(|e| format!("open /dev/urandom failed: {e}"))?;
@@ -87,7 +179,7 @@ fn fill_random(buf: &mut [u8]) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_random(buf: &mut [u8]) -> Result<(), String> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
 
@@ -112,7 +204,7 @@ pub fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -190,12 +282,82 @@ pub fn sha256_hex(data: &[u8]) -> String {
         state[7] = state[7].wrapping_add(h);
     }
 
-    let mut out = String::with_capacity(64);
-    for word in state {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    encode_hex(&sha256_bytes(data))
+}
+
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for b in k {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    for b in k {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    encode_hex(&sha256_bytes(&outer))
+}
+
+#[cfg(test)]
+pub fn b64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn b64url_decode(input: &str) -> Option<Vec<u8>> {
+    let s = input.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

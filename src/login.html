@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in — Veyra</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<style>
+  :root {
+    --bg: #faf7f0;
+    --panel: #ffffff;
+    --panel-2: #f5efe4;
+    --line: #e6dfd1;
+    --text: #161210;
+    --muted: #6b6258;
+    --accent: #4a3b8f;
+    --accent-fg: #f5efe4;
+    --bad: #b91c1c;
+    --bad-soft: rgba(185, 28, 28, 0.10);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  html[data-theme="dark"] {
+    --bg: #120f0e;
+    --panel: #1b1715;
+    --panel-2: #241f1c;
+    --line: #2e2723;
+    --text: #f5efe4;
+    --muted: #b8aea1;
+    --accent: #a494f9;
+    --accent-fg: #120f0e;
+    --bad: #f87171;
+    --bad-soft: rgba(248, 113, 113, 0.12);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    width: 100%;
+    max-width: 400px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 26px;
+    box-shadow: 0 10px 30px rgba(22, 18, 16, 0.08);
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; }
+  .brand img { width: 38px; height: 38px; display: block; border-radius: 9px; }
+  .brand h1 { margin: 0; font-size: 19px; font-weight: 800; letter-spacing: -0.02em; }
+  .brand h1 span { color: var(--accent); }
+  .sub { font-size: 12px; color: var(--muted); }
+  .theme-btn {
+    padding: 5px 10px;
+    font: 11px var(--mono);
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    margin-bottom: 6px;
+    color: var(--text);
+  }
+  .field { margin-bottom: 14px; }
+  input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: 14px var(--sans);
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  .submit-btn {
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font: 600 14px var(--sans);
+    cursor: pointer;
+    margin-top: 4px;
+  }
+  .submit-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .err {
+    margin-bottom: 12px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid rgba(185, 28, 28, 0.35);
+    background: var(--bad-soft);
+    color: var(--bad);
+    font-size: 12.5px;
+    display: none;
+  }
+  .err.show { display: block; }
+  .foot {
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="head">
+    <div class="brand">
+      <img src="/brand/mark.svg" alt="Veyra">
+      <div>
+        <h1>Vey<span>ra</span></h1>
+        <div class="sub">External Console Sign In</div>
+      </div>
+    </div>
+    <button type="button" class="theme-btn" id="themeToggle">Dark</button>
+  </div>
+
+  <div id="errBox" class="err" role="alert"></div>
+
+  <form id="loginForm">
+    <div class="field">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="username" required placeholder="user@example.com">
+    </div>
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Password">
+    </div>
+    <button id="submitBtn" class="submit-btn" type="submit">Sign In to Veyra</button>
+  </form>
+
+  <div class="foot">
+    Akses internal team member dilakukan melalui Orbit Hub. Halaman ini khusus pengguna eksternal yang terdaftar di database Veyra.
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+function applyTheme(t) {
+  const next = t === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  $('themeToggle').textContent = next === 'dark' ? 'Light' : 'Dark';
+  try { localStorage.setItem('veyra-theme', next); } catch {}
+}
+(() => {
+  let saved = null;
+  try { saved = localStorage.getItem('veyra-theme'); } catch {}
+  if (saved === 'dark' || saved === 'light') applyTheme(saved);
+  else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) applyTheme('dark');
+})();
+$('themeToggle').addEventListener('click', () => {
+  applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+});
+
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = $('errBox');
+  errBox.classList.remove('show');
+  errBox.textContent = '';
+  $('submitBtn').disabled = true;
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: $('email').value.trim(),
+        password: $('password').value
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Email atau password salah');
+    }
+    window.location.assign('/ui');
+  } catch (err) {
+    errBox.textContent = err.message || 'Login gagal';
+    errBox.classList.add('show');
+    $('submitBtn').disabled = false;
+  }
+});
+</script>
+</body>
+</html>

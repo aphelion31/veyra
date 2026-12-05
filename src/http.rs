@@ -4,25 +4,30 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
-use crate::auth::TokenAuth;
+use crate::auth::{
+    TokenAuth, mint_token, verify_orbit_sso_ticket, verify_orbit_sso_ticket_stateless,
+};
 use crate::cache::SqliteCache;
 use crate::enrich::EnrichEngine;
 use crate::mmdb::MmdbEngine;
 use crate::model::{
     AbuseInfo, CitGeoIpResponse, IpLocateResponse, IpRecord, LookupSource, is_bogon, parse_ip,
 };
+use crate::pg_store::{PgStore, SessionUser, UserSelector};
 use crate::rdap::RdapClient;
 use crate::updater::Updater;
 use crate::upstream::IpLocateClient;
@@ -49,7 +54,12 @@ pub struct AppState {
     pub mmdb: Arc<MmdbEngine>,
     pub enrich: Arc<EnrichEngine>,
     pub cache: Option<Arc<SqliteCache>>,
+    pub pg: Option<Arc<PgStore>>,
     pub auth: Arc<TokenAuth>,
+    pub require_ui_auth: bool,
+    pub orbit_sso_secret: Option<String>,
+    pub orbit_master_url: Option<String>,
+    pub sso_nonces: Mutex<HashMap<String, i64>>,
     pub upstream: Option<Arc<IpLocateClient>>,
     pub rdap: Option<Arc<RdapClient>>,
     pub updater: Option<Arc<Updater>>,
@@ -70,7 +80,9 @@ pub struct LookupQuery {
 
 const MAX_BULK_IPS: usize = 100;
 const MAX_BULK_CONCURRENCY: usize = 8;
+const SESSION_COOKIE_NAME: &str = "veyra_session";
 const UI_HTML: &str = include_str!("ui.html");
+const LOGIN_HTML: &str = include_str!("login.html");
 const MARK_SVG: &str = include_str!("../assets/brand/veyra-mark.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("../assets/brand/favicon.ico");
 static HDR_SOURCE: HeaderName = HeaderName::from_static("x-veyra-source");
@@ -83,6 +95,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics))
         .route("/actuator/prometheus", get(metrics))
         .route("/stats", get(stats))
+        .route("/login", get(login_page))
+        .route("/auth/orbit-sso", get(orbit_sso_callback))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/me", get(api_auth_me))
+        .route("/api/tokens", get(api_list_tokens).post(api_create_token))
+        .route("/api/tokens/{id}", delete(api_revoke_token))
+        .route("/api/users", get(api_list_users).post(api_create_user))
+        .route(
+            "/api/users/{id}",
+            patch(api_update_user).delete(api_delete_user),
+        )
         .route("/ui", get(ui_page))
         .route("/favicon.svg", get(brand_svg))
         .route("/brand/mark.svg", get(brand_svg))
@@ -104,12 +128,80 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+async fn current_session(state: &AppState, headers: &HeaderMap) -> Option<SessionUser> {
+    if let Some(pg) = state.pg.as_ref()
+        && let Some(raw) = extract_cookie(headers, SESSION_COOKIE_NAME)
+        && let Some(sess) = pg.load_session(&raw).await
+    {
+        return Some(sess);
+    }
+    if !is_external_proxy(headers)
+        && let Some(secret) = state.orbit_sso_secret.as_deref()
+        && let Some(ticket) = headers
+            .get("x-orbit-superadmin")
+            .and_then(|v| v.to_str().ok())
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(claims) = verify_orbit_sso_ticket_stateless(secret, ticket, now) {
+            return Some(SessionUser {
+                user_id: None,
+                email: claims.email,
+                name: claims.name,
+                role: "superadmin".to_owned(),
+                can_create_tokens: true,
+                source: "orbit_sso".to_owned(),
+            });
+        }
+    }
+    None
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+                && !v.trim().is_empty()
+            {
+                return Some(v.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie(raw: &str, max_age_secs: i64, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={raw}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{sec}"
+    )
+}
+
+fn is_external_proxy(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-veyra-proxy")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("external"))
+}
+
 async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if req.method() == Method::OPTIONS || !state.auth.is_required() {
+    if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
 
@@ -119,7 +211,9 @@ async fn auth_middleware(
         "/health"
             | "/actuator/health"
             | "/ready"
-            | "/ui"
+            | "/login"
+            | "/api/auth/login"
+            | "/auth/orbit-sso"
             | "/favicon.svg"
             | "/favicon.ico"
             | "/brand/mark.svg"
@@ -127,18 +221,46 @@ async fn auth_middleware(
         return next.run(req).await;
     }
 
-    if path == "/"
-        && !req.headers().contains_key("x-geoip-address")
-        && req
-            .headers()
-            .get(axum::http::header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|a| a.contains("text/html"))
+    if path == "/api/auth/me"
+        || path == "/api/auth/logout"
+        || path == "/api/tokens"
+        || path.starts_with("/api/tokens/")
+        || path == "/api/users"
+        || path.starts_with("/api/users/")
     {
         return next.run(req).await;
     }
 
-    if state.auth.is_cit_exempt() {
+    let is_browser_ui = path == "/ui"
+        || (path == "/"
+            && !req.headers().contains_key("x-geoip-address")
+            && req
+                .headers()
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| a.contains("text/html")));
+
+    if is_browser_ui {
+        if !state.require_ui_auth {
+            return next.run(req).await;
+        }
+        if current_session(&state, req.headers()).await.is_some() {
+            let mut resp = next.run(req).await;
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return resp;
+        }
+        let mut resp = Redirect::to("/login").into_response();
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    if !state.auth.is_required() {
+        return next.run(req).await;
+    }
+
+    if state.auth.is_cit_exempt() && !is_external_proxy(req.headers()) {
         let is_cit_single = path.starts_with('/')
             && !path[1..].contains('/')
             && !matches!(path, "/stats" | "/metrics");
@@ -153,7 +275,7 @@ async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
         .or_else(|| {
             req.headers()
-                .get(axum::http::header::AUTHORIZATION)
+                .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| {
                     s.strip_prefix("Bearer ")
@@ -163,14 +285,18 @@ async fn auth_middleware(
         .or_else(|| req.uri().query().and_then(extract_apikey_query));
 
     if token.is_some_and(|t| state.auth.verify(t)) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized: valid API key required" })),
-        )
-            .into_response()
+        return next.run(req).await;
     }
+
+    if current_session(&state, req.headers()).await.is_some() {
+        return next.run(req).await;
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Unauthorized: valid API key required" })),
+    )
+        .into_response()
 }
 
 fn extract_apikey_query(query: &str) -> Option<&str> {
@@ -204,7 +330,7 @@ async fn cors_middleware(
     );
     headers.insert(
         HeaderName::from_static("access-control-allow-methods"),
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         HeaderName::from_static("access-control-allow-headers"),
@@ -219,6 +345,515 @@ async fn cors_middleware(
 
 async fn ui_page() -> Html<&'static str> {
     Html(UI_HTML)
+}
+
+async fn login_page() -> Response {
+    let mut resp = Html(LOGIN_HTML).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    email: String,
+    password: String,
+}
+
+async fn api_auth_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginReq>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let user = match pg.authenticate_user(&body.email, &body.password).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Invalid email or password" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+    let token = match pg
+        .create_session(
+            Some(user.id),
+            &user.email,
+            &user.name,
+            &user.role,
+            user.can_create_tokens,
+            "local",
+        )
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    let cookie = build_session_cookie(&token, 12 * 3600, is_https_request(&headers));
+    let mut resp = Json(json!({
+        "user": {
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "can_manage_tokens": user.role == "admin" || user.can_create_tokens,
+            "is_admin": user.role == "admin",
+        }
+    }))
+    .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_auth_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(pg) = state.pg.as_ref()
+        && let Some(raw) = extract_cookie(&headers, SESSION_COOKIE_NAME)
+    {
+        pg.delete_session(&raw).await;
+    }
+    let cookie = build_session_cookie("", 0, is_https_request(&headers));
+    let mut resp = Json(json!({ "logged_out": true })).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "email": sess.email,
+        "name": sess.name,
+        "role": sess.role,
+        "source": sess.source,
+        "can_manage_tokens": sess.can_manage_tokens(),
+        "is_admin": sess.is_admin(),
+        "orbit_master_url": state.orbit_master_url,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OrbitSsoQuery {
+    ticket: Option<String>,
+}
+
+async fn orbit_sso_callback(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<OrbitSsoQuery>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PostgreSQL auth store not configured",
+        )
+            .into_response();
+    };
+    let Some(secret) = state.orbit_sso_secret.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ORBIT_SSO_SECRET not configured",
+        )
+            .into_response();
+    };
+    let Some(raw_ticket) = q.ticket.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return (StatusCode::BAD_REQUEST, "Missing SSO ticket").into_response();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let Some(claims) = verify_orbit_sso_ticket(secret, raw_ticket, now, &state.sso_nonces) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Invalid, expired, or already used Orbit SSO ticket",
+        )
+            .into_response();
+    };
+
+    let token = match pg
+        .create_session(
+            None,
+            &claims.email,
+            &claims.name,
+            "superadmin",
+            true,
+            "orbit_sso",
+        )
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    let cookie = build_session_cookie(&token, 12 * 3600, is_https_request(&headers));
+    let mut resp = Redirect::to("/ui").into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn api_list_tokens(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.can_manage_tokens() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Token permission denied" })),
+        )
+            .into_response();
+    }
+    let owner_filter = if sess.is_admin() { None } else { sess.user_id };
+    match pg.list_tokens(owner_filter).await {
+        Ok(tokens) => Json(json!({ "tokens": tokens })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateTokenReq {
+    name: String,
+}
+
+async fn api_create_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateTokenReq>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.can_manage_tokens() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Token permission denied" })),
+        )
+            .into_response();
+    }
+    let clean_name = body.name.trim();
+    if clean_name.is_empty() || clean_name.len() > 80 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Valid token name required (1..80 chars)" })),
+        )
+            .into_response();
+    }
+    let Ok((raw, prefix, hash)) = mint_token() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Token generation failed" })),
+        )
+            .into_response();
+    };
+    match pg
+        .create_token(clean_name, &prefix, &hash, &sess.email, sess.user_id)
+        .await
+    {
+        Ok(record) => {
+            state.auth.add_pg_hash(hash);
+            (
+                StatusCode::CREATED,
+                Json(json!({ "token": raw, "record": record })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_revoke_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.can_manage_tokens() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Token permission denied" })),
+        )
+            .into_response();
+    }
+    let owner_filter = if sess.is_admin() { None } else { sess.user_id };
+    match pg.revoke_token(id, owner_filter).await {
+        Ok(true) => {
+            if let Ok(hashes) = pg.load_active_token_hashes().await {
+                state.auth.reload_pg_hashes(hashes);
+            }
+            Json(json!({ "revoked": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Token not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_list_users(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin only" })),
+        )
+            .into_response();
+    }
+    match pg.list_users().await {
+        Ok(users) => Json(json!({ "users": users })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateExternalUserReq {
+    name: String,
+    email: String,
+    password: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    can_create_tokens: bool,
+}
+
+async fn api_create_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateExternalUserReq>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin only" })),
+        )
+            .into_response();
+    }
+    match pg
+        .create_user(
+            &body.email,
+            &body.name,
+            &body.password,
+            body.role.as_deref().unwrap_or("user"),
+            body.can_create_tokens,
+            Some(&sess.email),
+        )
+        .await
+    {
+        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateExternalUserReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    can_create_tokens: Option<bool>,
+    #[serde(default)]
+    is_active: Option<bool>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn api_update_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateExternalUserReq>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin only" })),
+        )
+            .into_response();
+    }
+    match pg
+        .update_user(
+            id,
+            body.name.as_deref(),
+            body.role.as_deref(),
+            body.can_create_tokens,
+            body.is_active,
+            body.password.as_deref(),
+        )
+        .await
+    {
+        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "User not found" })),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(pg) = state.pg.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PostgreSQL auth store not configured" })),
+        )
+            .into_response();
+    };
+    let Some(sess) = current_session(&state, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response();
+    };
+    if !sess.is_admin() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Admin only" })),
+        )
+            .into_response();
+    }
+    match pg.delete_user(UserSelector::Id(id)).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "User not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 async fn brand_svg() -> Response {
@@ -246,7 +881,10 @@ async fn favicon_ico() -> Response {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "status": "UP" }))
+    Json(json!({
+        "status": "UP",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn metrics(State(state): State<Arc<AppState>>) -> Response {
