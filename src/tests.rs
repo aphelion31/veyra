@@ -718,6 +718,13 @@ fn reads_real_downloaded_mmdbs_and_enrich_if_present() {
     );
     assert!(!rec.locate.privacy.is_hosting);
 
+    // 1b. Dynamic Telkomsel Surabaya IP (110.139.29.146): 2-of-3 DB consensus overrides Merged-IP Jakarta fallback
+    let sby_telkom = engine
+        .lookup("110.139.29.146".parse().unwrap(), &enrich)
+        .unwrap();
+    assert_eq!(sby_telkom.locate.city.as_deref(), Some("Surabaya"));
+    assert_eq!(sby_telkom.locate.subdivision.as_deref(), Some("East Java"));
+
     // 2. Biznet Gio VPS IP -> Bogor + hosting + APNIC + is_hosting=true
     let vps = engine
         .lookup("103.58.101.31".parse().unwrap(), &enrich)
