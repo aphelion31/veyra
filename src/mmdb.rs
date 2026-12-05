@@ -529,19 +529,84 @@ impl MmdbEngine {
 
         let mut coords_replaced = false;
 
+        let need_ip2l = city.is_none()
+            || subdivision.is_none()
+            || postal_code.is_none()
+            || subdivision.is_some();
+        let mut ip2l_rec = if need_ip2l {
+            guard.ip2loc_bin.as_ref().and_then(|ip2l| ip2l.lookup(ip))
+        } else {
+            None
+        };
+
+        let mut cached_fallback: Option<Option<(FlexibleCityRecord, usize)>> = None;
+        let mut consensus_overridden = false;
+
+        if subdivision.is_some()
+            && let Some(rec) = ip2l_rec.as_ref()
+            && let Some(ip2l_reg) = rec.region.as_deref()
+            && !same_region(subdivision.as_deref(), Some(ip2l_reg))
+            && (country_code.is_none()
+                || rec.country_code.is_none()
+                || country_code == rec.country_code)
+        {
+            let fb = guard
+                .fallback_city
+                .as_ref()
+                .and_then(|r| lookup_opt::<FlexibleCityRecord>(r, ip));
+            if let Some((fb_raw, fb_prefix)) = fb {
+                let fb_ex = extract_city(fb_raw);
+                let fb_cc_ok = (country_code.is_none()
+                    || fb_ex.country_code.is_none()
+                    || country_code == fb_ex.country_code)
+                    && (rec.country_code.is_none()
+                        || fb_ex.country_code.is_none()
+                        || rec.country_code == fb_ex.country_code);
+                if fb_cc_ok && same_region(Some(ip2l_reg), fb_ex.subdivision.as_deref()) {
+                    let target_cc = country_code
+                        .as_deref()
+                        .or(rec.country_code.as_deref())
+                        .or(fb_ex.country_code.as_deref());
+                    city = canonicalize_ip2loc_city(target_cc, Some(ip2l_reg), rec.city.clone())
+                        .or(fb_ex.city);
+                    subdivision = Some(ip2l_reg.to_string());
+                    if fb_ex.stateprov_code.is_some() {
+                        stateprov_code = fb_ex.stateprov_code;
+                    }
+                    if rec.postal_code.is_some() {
+                        postal_code = rec.postal_code.clone();
+                    }
+                    if let (Some(lat), Some(lon)) = (rec.latitude, rec.longitude) {
+                        latitude = Some(lat);
+                        longitude = Some(lon);
+                        coords_replaced = true;
+                    }
+                    if city_prefix_len.is_none() {
+                        city_prefix_len = Some(fb_prefix);
+                    }
+                    consensus_overridden = true;
+                }
+            } else {
+                cached_fallback = Some(None);
+            }
+        }
+
         // Priority 1 fallback: IP2Location LITE DB11 BIN (clean major city + 5-dec coords + postal).
-        if (city.is_none() || subdivision.is_none() || postal_code.is_none())
-            && let Some(ip2l) = guard.ip2loc_bin.as_ref()
-            && let Some(rec) = ip2l.lookup(ip)
+        if !consensus_overridden
+            && (city.is_none() || subdivision.is_none() || postal_code.is_none())
+            && let Some(rec) = ip2l_rec.take()
         {
             let country_matches = country_code.is_none()
                 || rec.country_code.is_none()
                 || country_code == rec.country_code;
             if country_matches {
                 let primary_had_city = city.is_some();
-                let same_city = city.is_some() && city == rec.city;
+                let target_cc = country_code.as_deref().or(rec.country_code.as_deref());
+                let target_reg = subdivision.as_deref().or(rec.region.as_deref());
+                let canon_city = canonicalize_ip2loc_city(target_cc, target_reg, rec.city);
+                let same_city = city.is_some() && city == canon_city;
                 if city.is_none() {
-                    city = rec.city;
+                    city = canon_city;
                 }
                 if subdivision.is_none() {
                     subdivision = rec.region;
@@ -566,13 +631,19 @@ impl MmdbEngine {
         }
 
         // Priority 2/3 fallback: optional IP2Location MMDB & DB-IP Lite City MMDB.
-        for reader_opt in [guard.ip2location.as_ref(), guard.fallback_city.as_ref()] {
+        let secondary_readers = [guard.ip2location.as_ref(), guard.fallback_city.as_ref()];
+        for (idx, reader_opt) in secondary_readers.into_iter().enumerate() {
             if city.is_some() && subdivision.is_some() {
                 break;
             }
-            if let Some(reader) = reader_opt
-                && let Some((rec, prefix_len)) = lookup_opt::<FlexibleCityRecord>(reader, ip)
+            let looked = if idx == 1
+                && let Some(cached) = cached_fallback.take()
             {
+                cached
+            } else {
+                reader_opt.and_then(|r| lookup_opt::<FlexibleCityRecord>(r, ip))
+            };
+            if let Some((rec, prefix_len)) = looked {
                 let ex = extract_city(rec);
                 let country_matches = country_code.is_none()
                     || ex.country_code.is_none()
@@ -931,6 +1002,30 @@ impl MmdbEngine {
             locate,
         })
     }
+}
+
+fn same_region(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a.map(str::trim), b.map(str::trim)) {
+        (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+fn canonicalize_ip2loc_city(
+    cc: Option<&str>,
+    region: Option<&str>,
+    city: Option<String>,
+) -> Option<String> {
+    // ponytail: IP2Location LITE DB11 labels the Surabaya centroid (60135, -7.26399,112.73463) as kelurahan "Mergoyoso"; remove if upstream normalizes.
+    if cc.is_some_and(|c| c.eq_ignore_ascii_case("ID"))
+        && same_region(region, Some("East Java"))
+        && city
+            .as_deref()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("Mergoyoso"))
+    {
+        return Some("Surabaya".to_string());
+    }
+    city
 }
 
 fn load_ip2loc_or_keep(path: Option<&Path>, had_previous: bool) -> Option<Ip2LocReader> {
