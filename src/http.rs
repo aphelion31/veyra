@@ -1635,9 +1635,15 @@ mod tests {
     #[test]
     fn extract_client_ip_prefers_cloudflare_and_skips_private_hops() {
         let mut h = HeaderMap::new();
-        h.insert("cf-connecting-ip", HeaderValue::from_static("110.139.29.146"));
+        h.insert(
+            "cf-connecting-ip",
+            HeaderValue::from_static("110.139.29.146"),
+        );
         h.insert("true-client-ip", HeaderValue::from_static("203.0.113.5"));
-        h.insert("x-forwarded-for", HeaderValue::from_static("172.68.211.66, 10.100.20.2"));
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("172.68.211.66, 10.100.20.2"),
+        );
         h.insert("x-real-ip", HeaderValue::from_static("10.100.20.2"));
         assert_eq!(
             extract_client_ip(&h, Some("127.0.0.1".parse().unwrap())),
@@ -1646,21 +1652,30 @@ mod tests {
 
         let mut h_true = HeaderMap::new();
         h_true.insert("true-client-ip", HeaderValue::from_static("36.80.1.2"));
-        h_true.insert("x-forwarded-for", HeaderValue::from_static("172.71.218.107"));
+        h_true.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("172.71.218.107"),
+        );
         assert_eq!(
             extract_client_ip(&h_true, None),
             Some("36.80.1.2".parse().unwrap())
         );
 
         let mut h_xff = HeaderMap::new();
-        h_xff.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1, 172.18.0.2, 36.80.1.2:443"));
+        h_xff.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, 172.18.0.2, 36.80.1.2:443"),
+        );
         assert_eq!(
             extract_client_ip(&h_xff, None),
             Some("36.80.1.2".parse().unwrap())
         );
 
         let mut h_v6 = HeaderMap::new();
-        h_v6.insert("x-forwarded-for", HeaderValue::from_static("10.0.0.1, [2606:4700:4700::1111]:8443"));
+        h_v6.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.1, [2606:4700:4700::1111]:8443"),
+        );
         assert_eq!(
             extract_client_ip(&h_v6, None),
             Some("2606:4700:4700::1111".parse().unwrap())
