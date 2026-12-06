@@ -508,10 +508,31 @@ pub fn default_feeds(
         false,
     );
     push(
-        "ipsum-l3",
+        "ipsum-l2",
         &enrich_cfg.ipsum_path,
-        "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/3.txt".to_owned(),
-        50_000,
+        "https://raw.githubusercontent.com/stamparm/ipsum/master/levels/2.txt".to_owned(),
+        100_000,
+        false,
+    );
+    push(
+        "open-proxies",
+        &enrich_cfg.open_proxies_path,
+        "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/all.txt".to_owned(),
+        5_000,
+        false,
+    );
+    push(
+        "firehol-l2",
+        &enrich_cfg.firehol_l2_path,
+        "https://iplists.firehol.org/files/firehol_level2.netset".to_owned(),
+        20_000,
+        false,
+    );
+    push(
+        "blocklist-de",
+        &enrich_cfg.blocklist_de_path,
+        "https://lists.blocklist.de/lists/all.txt".to_owned(),
+        20_000,
         false,
     );
     push(
@@ -568,6 +589,104 @@ pub fn default_feeds(
         &enrich_cfg.states_csv_path,
         "https://raw.githubusercontent.com/dr5hn/countries-states-cities-database/master/csv/states.csv".to_owned(),
         200_000,
+        false,
+    );
+    push(
+        "aws-ip-ranges",
+        &enrich_cfg.aws_ip_ranges_path,
+        "https://ip-ranges.amazonaws.com/ip-ranges.json".to_owned(),
+        500_000,
+        false,
+    );
+    push(
+        "gcp-cloud-ranges",
+        &enrich_cfg.gcp_ip_ranges_path,
+        "https://www.gstatic.com/ipranges/cloud.json".to_owned(),
+        20_000,
+        false,
+    );
+    push(
+        "gcp-goog-ranges",
+        &enrich_cfg.gcp_goog_ranges_path,
+        "https://www.gstatic.com/ipranges/goog.json".to_owned(),
+        1_000,
+        false,
+    );
+    push(
+        "azure-servicetags",
+        &enrich_cfg.azure_v4_path,
+        "https://raw.githubusercontent.com/jensihnow/AzurePublicIPAddressRanges/main/ServiceTags_Public.json".to_owned(),
+        500_000,
+        false,
+    );
+    push(
+        "azure-v6",
+        &enrich_cfg.azure_v6_path,
+        "https://raw.githubusercontent.com/rezmoss/cloud-provider-ip-addresses/main/azure/azure_ips_v6.txt".to_owned(),
+        100_000,
+        false,
+    );
+    push(
+        "cloudflare-v4",
+        &enrich_cfg.cloudflare_v4_path,
+        "https://www.cloudflare.com/ips-v4".to_owned(),
+        100,
+        false,
+    );
+    push(
+        "cloudflare-v6",
+        &enrich_cfg.cloudflare_v6_path,
+        "https://www.cloudflare.com/ips-v6".to_owned(),
+        50,
+        false,
+    );
+    push(
+        "fastly-ranges",
+        &enrich_cfg.fastly_ranges_path,
+        "https://api.fastly.com/public-ip-list".to_owned(),
+        150,
+        false,
+    );
+    push(
+        "github-meta",
+        &enrich_cfg.github_meta_path,
+        "https://api.github.com/meta".to_owned(),
+        20_000,
+        false,
+    );
+    push(
+        "oracle-ranges",
+        &enrich_cfg.oracle_ranges_path,
+        "https://docs.oracle.com/en-us/iaas/tools/public_ip_ranges.json".to_owned(),
+        20_000,
+        false,
+    );
+    push(
+        "digitalocean-geo",
+        &enrich_cfg.digitalocean_csv_path,
+        "https://digitalocean.com/geo/google.csv".to_owned(),
+        5_000,
+        false,
+    );
+    push(
+        "linode-geo",
+        &enrich_cfg.linode_csv_path,
+        "https://geoip.linode.com/".to_owned(),
+        10_000,
+        false,
+    );
+    push(
+        "vultr-geo",
+        &enrich_cfg.vultr_json_path,
+        "https://geofeed.constant.com/".to_owned(),
+        2_000,
+        false,
+    );
+    push(
+        "hetzner-v4",
+        &enrich_cfg.hetzner_v4_path,
+        "https://raw.githubusercontent.com/rezmoss/cloud-provider-ip-addresses/main/hetzner/hetzner_ips_v4.txt".to_owned(),
+        1_000,
         false,
     );
 
