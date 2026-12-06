@@ -89,10 +89,30 @@ pub struct AbuseInfo {
     pub phone: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostingInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
 /// Canonical IPLocate-compatible payload used for cache storage and `/api/lookup/{ip}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpLocateResponse {
     pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimal: Option<String>,
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub country: Option<String>,
     pub country_code: Option<String>,
     #[serde(default)]
@@ -110,6 +130,10 @@ pub struct IpLocateResponse {
     pub is_anycast: bool,
     #[serde(default)]
     pub is_satellite: bool,
+    #[serde(default)]
+    pub is_mobile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asn: Option<AsnInfo>,
     #[serde(default)]
@@ -118,12 +142,31 @@ pub struct IpLocateResponse {
     pub company: Option<CompanyInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abuse: Option<AbuseInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosting: Option<HostingInfo>,
+}
+
+pub fn ip_version_of(ip: IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(_) => 4,
+        IpAddr::V6(_) => 6,
+    }
+}
+
+pub fn ip_to_decimal(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4).to_string(),
+        IpAddr::V6(v6) => u128::from(v6).to_string(),
+    }
 }
 
 impl IpLocateResponse {
     pub fn bogon(ip: IpAddr) -> Self {
         Self {
             ip: ip.to_string(),
+            ip_version: Some(ip_version_of(ip)),
+            decimal: Some(ip_to_decimal(ip)),
+            hostname: None,
             country: None,
             country_code: None,
             is_eu: false,
@@ -138,6 +181,8 @@ impl IpLocateResponse {
             calling_code: None,
             is_anycast: false,
             is_satellite: false,
+            is_mobile: false,
+            connection_type: None,
             asn: None,
             privacy: PrivacyInfo {
                 is_bogon: true,
@@ -145,6 +190,7 @@ impl IpLocateResponse {
             },
             company: None,
             abuse: None,
+            hosting: None,
         }
     }
 }
@@ -164,6 +210,12 @@ pub struct IpRecord {
 impl IpRecord {
     pub fn from_locate(mut locate: IpLocateResponse, queried_ip: IpAddr) -> Self {
         locate.ip = queried_ip.to_string();
+        if locate.ip_version.is_none() {
+            locate.ip_version = Some(ip_version_of(queried_ip));
+        }
+        if locate.decimal.is_none() {
+            locate.decimal = Some(ip_to_decimal(queried_ip));
+        }
         let meta = locate.country_code.as_deref().and_then(country_meta);
         let continent_code = locate
             .continent

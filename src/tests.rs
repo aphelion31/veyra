@@ -26,25 +26,29 @@ use crate::auth::{
 };
 use crate::cache::SqliteCache;
 use crate::enrich::{
-    EnrichConfig, EnrichEngine, GeoFeedIndex, Rir, classify_hosting_and_type, merge_u32,
-    timezone_from_coords,
+    CloudHostingIndex, EnrichConfig, EnrichEngine, GeoFeedIndex, Rir, classify_connection_type,
+    classify_hosting_and_type, is_mobile_carrier, merge_u32, timezone_from_coords,
 };
 use crate::http::{AppState, Counters, LookupMode, build_router};
 use crate::ip2loc::Ip2LocReader;
 use crate::mmdb::{MmdbConfig, MmdbEngine, format_cidr};
 use crate::model::{
-    AsnInfo, CompanyInfo, IpLocateResponse, IpRecord, PrivacyInfo, country_meta, is_bogon,
-    parse_ip, public_ip,
+    AsnInfo, CompanyInfo, HostingInfo, IpLocateResponse, IpRecord, PrivacyInfo, country_meta,
+    ip_to_decimal, ip_version_of, is_bogon, parse_ip, public_ip,
 };
-use crate::rdap::{RdapClient, parse_rdap_abuse};
+use crate::rdap::{RdapClient, parse_rdap_abuse, parse_rdap_full};
 use crate::updater::{
     UpdateFeed, UpdateSummary, Updater, UpdaterConfig, default_feeds, parse_hhmm, secs_until_daily,
 };
 use crate::upstream::IpLocateClient;
 
 fn sample_locate(ip: &str) -> IpLocateResponse {
+    let parsed = ip.parse::<IpAddr>().ok();
     IpLocateResponse {
         ip: ip.to_owned(),
+        ip_version: parsed.map(ip_version_of),
+        decimal: parsed.map(ip_to_decimal),
+        hostname: None,
         country: Some("Indonesia".to_owned()),
         country_code: Some("ID".to_owned()),
         is_eu: false,
@@ -59,6 +63,8 @@ fn sample_locate(ip: &str) -> IpLocateResponse {
         calling_code: Some("62".to_owned()),
         is_anycast: false,
         is_satellite: false,
+        is_mobile: false,
+        connection_type: Some("Hosting / Datacenter".to_owned()),
         asn: Some(AsnInfo {
             asn: Some("AS23693".to_owned()),
             route: Some("182.8.97.0/24".to_owned()),
@@ -80,6 +86,10 @@ fn sample_locate(ip: &str) -> IpLocateResponse {
             company_type: Some("isp".to_owned()),
         }),
         abuse: None,
+        hosting: Some(HostingInfo {
+            provider: Some("PT. Telekomunikasi Selular".to_owned()),
+            ..HostingInfo::default()
+        }),
     }
 }
 
@@ -108,6 +118,7 @@ fn empty_state_with(
         sso_nonces: Default::default(),
         upstream,
         rdap: None,
+        rdns: None,
         updater: None,
         cors_origin: "*".to_owned(),
         mode,
@@ -682,7 +693,7 @@ fn reads_real_downloaded_mmdbs_and_enrich_if_present() {
     });
     let enrich = EnrichEngine::open(EnrichConfig {
         icloud_relay_path: Some(data_dir.join("icloud-relay.csv")),
-        ipsum_path: Some(data_dir.join("ipsum-l3.txt")),
+        ipsum_path: Some(data_dir.join("ipsum-l2.txt")),
         iana_asn1_path: Some(data_dir.join("iana-asn-1.csv")),
         iana_asn2_path: Some(data_dir.join("iana-asn-2.csv")),
         geofeed_path: Some(data_dir.join("geofeeds.csv")),
@@ -691,6 +702,23 @@ fn reads_real_downloaded_mmdbs_and_enrich_if_present() {
         spamhaus_v4_path: Some(data_dir.join("spamhaus-drop.txt")),
         spamhaus_v6_path: Some(data_dir.join("spamhaus-dropv6.txt")),
         states_csv_path: Some(data_dir.join("states.csv")),
+        open_proxies_path: Some(data_dir.join("open-proxies.txt")),
+        firehol_l2_path: Some(data_dir.join("firehol-l2.netset")),
+        blocklist_de_path: Some(data_dir.join("blocklist-de.txt")),
+        aws_ip_ranges_path: Some(data_dir.join("aws-ip-ranges.json")),
+        gcp_ip_ranges_path: Some(data_dir.join("gcp-cloud.json")),
+        gcp_goog_ranges_path: Some(data_dir.join("gcp-goog.json")),
+        azure_v4_path: Some(data_dir.join("azure-servicetags.json")),
+        azure_v6_path: Some(data_dir.join("azure-v6.txt")),
+        cloudflare_v4_path: Some(data_dir.join("cloudflare-v4.txt")),
+        cloudflare_v6_path: Some(data_dir.join("cloudflare-v6.txt")),
+        fastly_ranges_path: Some(data_dir.join("fastly.json")),
+        github_meta_path: Some(data_dir.join("github-meta.json")),
+        oracle_ranges_path: Some(data_dir.join("oracle-ranges.json")),
+        digitalocean_csv_path: Some(data_dir.join("digitalocean.csv")),
+        linode_csv_path: Some(data_dir.join("linode.csv")),
+        vultr_json_path: Some(data_dir.join("vultr.csv")),
+        hetzner_v4_path: Some(data_dir.join("hetzner-v4.txt")),
     });
 
     let st = engine.status();
@@ -788,6 +816,88 @@ fn reads_real_downloaded_mmdbs_and_enrich_if_present() {
             .unwrap();
         assert!(sl.locate.is_satellite);
         assert_eq!(sl.locate.city.as_deref(), Some("Jakarta"));
+        assert_eq!(
+            sl.locate.asn.as_ref().unwrap().asn_type.as_deref(),
+            Some("isp")
+        );
+        assert_eq!(
+            sl.locate.company.as_ref().unwrap().company_type.as_deref(),
+            Some("isp")
+        );
+        assert_eq!(sl.locate.connection_type.as_deref(), Some("Satellite"));
+    }
+
+    // Verify clean cloud/DNS/CDN IPs have NO false-positive is_proxy / is_anonymous
+    for clean_ip in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "3.5.140.2",
+        "20.112.250.133",
+        "2606:4700:4700::1111",
+        "172.224.224.1",
+    ] {
+        let r = engine.lookup(clean_ip.parse().unwrap(), &enrich).unwrap();
+        assert!(
+            !r.locate.privacy.is_proxy,
+            "unexpected is_proxy=true for {clean_ip}"
+        );
+        assert!(
+            !r.locate.privacy.is_anonymous,
+            "unexpected is_anonymous=true for {clean_ip}"
+        );
+        assert!(
+            r.locate.privacy.is_hosting,
+            "expected is_hosting=true for {clean_ip}"
+        );
+    }
+
+    // Verify cloud hosting attribution from official feeds + OpenASN fallback
+    if data_dir.join("aws-ip-ranges.json").exists() {
+        let aws = engine
+            .lookup("3.5.140.2".parse().unwrap(), &enrich)
+            .unwrap();
+        let h = aws.locate.hosting.as_ref().unwrap();
+        assert_eq!(h.provider.as_deref(), Some("Amazon Web Services"));
+        assert_eq!(h.region.as_deref(), Some("ap-northeast-2"));
+        assert_eq!(aws.locate.ip_version, Some(4));
+        assert_eq!(aws.locate.decimal.as_deref(), Some("50695170"));
+    }
+    if data_dir.join("azure-servicetags.json").exists() {
+        let az = engine
+            .lookup("20.112.250.133".parse().unwrap(), &enrich)
+            .unwrap();
+        let h = az.locate.hosting.as_ref().unwrap();
+        assert_eq!(h.provider.as_deref(), Some("Microsoft Azure"));
+        assert_eq!(h.region.as_deref(), Some("centralus"));
+    }
+    if data_dir.join("cloudflare-v6.txt").exists() {
+        let cf6 = engine
+            .lookup("2606:4700:4700::1111".parse().unwrap(), &enrich)
+            .unwrap();
+        assert_eq!(
+            cf6.locate.hosting.as_ref().unwrap().provider.as_deref(),
+            Some("Cloudflare")
+        );
+        assert_eq!(cf6.locate.ip_version, Some(6));
+    }
+    assert_eq!(
+        vps.locate.hosting.as_ref().unwrap().provider.as_deref(),
+        Some("PT Biznet Gio Nusantara")
+    );
+    assert!(rec.locate.is_mobile);
+    assert_eq!(rec.locate.connection_type.as_deref(), Some("Mobile"));
+    assert!(!sby_telkom.locate.is_mobile);
+    assert_eq!(
+        sby_telkom.locate.connection_type.as_deref(),
+        Some("Residential / ISP")
+    );
+    if data_dir.join("firehol-l2.netset").exists() {
+        let tor = engine
+            .lookup("185.220.101.1".parse().unwrap(), &enrich)
+            .unwrap();
+        assert!(tor.locate.privacy.is_abuser);
+        assert!(tor.locate.privacy.is_tor);
+        assert!(tor.locate.privacy.is_anonymous);
     }
     if data_dir.join("tor-exits.txt").exists() {
         assert!(est.tor_exit_ips > 100);
@@ -960,8 +1070,25 @@ async fn single_field_cors_jsonp_metrics_ui_and_16_scheduled_feeds() {
         geofeed_path: Some("8".into()),
         starlink_path: Some("9".into()),
         states_csv_path: Some("10".into()),
+        open_proxies_path: Some("11".into()),
+        firehol_l2_path: Some("12".into()),
+        blocklist_de_path: Some("13".into()),
+        aws_ip_ranges_path: Some("14".into()),
+        gcp_ip_ranges_path: Some("15".into()),
+        gcp_goog_ranges_path: Some("16".into()),
+        azure_v4_path: Some("17".into()),
+        azure_v6_path: Some("18".into()),
+        cloudflare_v4_path: Some("19".into()),
+        cloudflare_v6_path: Some("20".into()),
+        fastly_ranges_path: Some("21".into()),
+        github_meta_path: Some("22".into()),
+        oracle_ranges_path: Some("23".into()),
+        digitalocean_csv_path: Some("24".into()),
+        linode_csv_path: Some("25".into()),
+        vultr_json_path: Some("26".into()),
+        hetzner_v4_path: Some("27".into()),
     };
-    assert_eq!(default_feeds(&mmdb_cfg, &enrich_cfg, false).len(), 16);
+    assert_eq!(default_feeds(&mmdb_cfg, &enrich_cfg, false).len(), 33);
 }
 
 #[test]
@@ -1247,6 +1374,7 @@ async fn cit_routes_and_non_abuse_fields_never_call_rdap() {
         sso_nonces: Default::default(),
         upstream: None,
         rdap: Some(rdap),
+        rdns: None,
         updater: None,
         cors_origin: "*".to_owned(),
         mode: LookupMode::Local,
@@ -1359,6 +1487,7 @@ async fn api_key_middleware_protects_endpoints_and_allows_health_and_cit_exempt(
         sso_nonces: Default::default(),
         upstream: None,
         rdap: None,
+        rdns: None,
         updater: None,
         cors_origin: "*".to_owned(),
         mode: LookupMode::Hybrid,
@@ -1529,6 +1658,7 @@ async fn ui_auth_redirects_unauthenticated_to_login_and_health_exposes_version()
         sso_nonces: Default::default(),
         upstream: None,
         rdap: None,
+        rdns: None,
         updater: None,
         cors_origin: "*".to_owned(),
         mode: LookupMode::Local,
@@ -1642,4 +1772,240 @@ fn ui_header_omits_redundant_orbit_back_button() {
     let html = include_str!("ui.html");
     assert!(!html.contains("orbitBackLink"));
     assert!(!html.contains("← Orbit"));
+}
+
+#[tokio::test]
+async fn rdap_follows_referral_past_stub_ranks_abuse_email_and_extracts_org() {
+    let apnic_router = Router::new().route(
+        "/apnic/1.1.1.1",
+        get(|| async {
+            Json(json!({
+                "name": "APNIC-LABS",
+                "country": "AU",
+                "startAddress": "1.1.1.0",
+                "endAddress": "1.1.1.255",
+                "entities": [
+                    {
+                        "handle": "ORG-ARAD1-AP",
+                        "roles": ["registrant"],
+                        "vcardArray": ["vcard", [
+                            ["kind", {}, "text", "org"],
+                            ["fn", {}, "text", "APNIC Research and Development"]
+                        ]]
+                    },
+                    {
+                        "handle": "IRT-APNICRANDNET-AU",
+                        "roles": ["abuse"],
+                        "vcardArray": ["vcard", [
+                            ["fn", {}, "text", "IRT-APNICRANDNET-AU"],
+                            ["email", {}, "text", "helpdesk@apnic.net"]
+                        ]]
+                    }
+                ]
+            }))
+        }),
+    );
+    let apnic_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let apnic_addr = apnic_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        serve(apnic_listener, apnic_router).await.unwrap();
+    });
+
+    let arin_router = Router::new().route(
+        "/arin/1.1.1.1",
+        get(move || async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "location",
+                HeaderValue::from_str(&format!("http://{apnic_addr}/apnic/1.1.1.1")).unwrap(),
+            );
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                headers,
+                Json(json!({
+                    "entities": [{
+                        "handle": "IRT-APNICRANDNET-AU",
+                        "roles": ["abuse"],
+                        "vcardArray": ["vcard", [
+                            ["fn", {}, "text", "IRT-APNICRANDNET-AU"],
+                            ["email", {}, "text", "search-apnic-not-arin@apnic.net"]
+                        ]]
+                    }]
+                })),
+            )
+        }),
+    );
+    let arin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let arin_addr = arin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        serve(arin_listener, arin_router).await.unwrap();
+    });
+
+    let client = RdapClient::new(2000).unwrap();
+    let res = client
+        .lookup_url_full(&format!("http://{arin_addr}/arin/1.1.1.1"))
+        .await;
+    assert_eq!(
+        res.abuse.as_ref().and_then(|a| a.email.as_deref()),
+        Some("helpdesk@apnic.net")
+    );
+    assert_eq!(
+        res.company_name.as_deref(),
+        Some("APNIC Research and Development")
+    );
+    assert_eq!(res.netname.as_deref(), Some("APNIC-LABS"));
+
+    // RIPE puts individual maintainer before ORG registrant
+    let ripe_json = json!({
+        "name": "ARTIKEL10",
+        "country": "DE",
+        "startAddress": "185.220.101.0",
+        "endAddress": "185.220.101.255",
+        "entities": [
+            {
+                "handle": "ARTIKEL10-MNT",
+                "roles": ["registrant"],
+                "vcardArray": ["vcard", [
+                    ["kind", {}, "text", "individual"],
+                    ["fn", {}, "text", "ARTIKEL10-MNT"]
+                ]]
+            },
+            {
+                "handle": "ORG-AE101-RIPE",
+                "roles": ["registrant"],
+                "vcardArray": ["vcard", [
+                    ["kind", {}, "text", "org"],
+                    ["fn", {}, "text", "Artikel10 e.V."]
+                ]]
+            },
+            {
+                "handle": "AE5603-RIPE",
+                "roles": ["abuse"],
+                "vcardArray": ["vcard", [
+                    ["fn", {}, "text", "Abuse"],
+                    ["email", {}, "text", "hostmaster@artikel10.org"],
+                    ["email", {}, "text", "abuse@artikel10.org"]
+                ]]
+            }
+        ]
+    });
+    let parsed_ripe = parse_rdap_full(&ripe_json);
+    assert_eq!(parsed_ripe.company_name.as_deref(), Some("Artikel10 e.V."));
+    assert_eq!(
+        parsed_ripe.abuse.as_ref().and_then(|a| a.email.as_deref()),
+        Some("abuse@artikel10.org")
+    );
+    assert_eq!(
+        parsed_ripe.abuse.as_ref().and_then(|a| a.name.as_deref()),
+        Some("Artikel10 e.V.")
+    );
+}
+
+#[test]
+fn sqlite_cache_reads_legacy_rdap_and_rdns_entries() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy.sqlite");
+    let cache = SqliteCache::open(&db_path).unwrap();
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    conn.execute(
+        "INSERT INTO rdap_cache (net_key, payload, fetched_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            "8.8.8.0/24",
+            r#"{"address":"1600 Amphitheatre Pkwy","country_code":"US","email":"network-abuse@google.com","name":"Google LLC","network":"8.8.8.0 - 8.8.8.255","phone":"+1-650-253-0000"}"#,
+            now
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let full = cache.get_rdap_full("8.8.8.0/24", 3600).unwrap();
+    assert_eq!(
+        full.abuse.as_ref().and_then(|a| a.email.as_deref()),
+        Some("network-abuse@google.com")
+    );
+
+    cache.put_rdns("8.8.8.8", Some("dns.google"));
+    cache.put_rdns("103.58.101.31", None);
+    assert_eq!(
+        cache.get_rdns("8.8.8.8", 3600),
+        Some(Some("dns.google".to_owned()))
+    );
+    assert_eq!(cache.get_rdns("103.58.101.31", 3600), Some(None));
+    assert_eq!(cache.rdns_count(), 2);
+}
+
+#[test]
+fn cloud_hosting_longest_prefix_rank_and_decimal_helpers() {
+    assert_eq!(ip_version_of("8.8.8.8".parse().unwrap()), 4);
+    assert_eq!(ip_to_decimal("8.8.8.8".parse().unwrap()), "134744072");
+    assert_eq!(ip_version_of("2606:4700:4700::1111".parse().unwrap()), 6);
+    assert_eq!(
+        ip_to_decimal("2606:4700:4700::1111".parse().unwrap()),
+        "50543257694033307102031451402929180945"
+    );
+
+    assert!(is_mobile_carrier(
+        Some("PT. Telekomunikasi Selular"),
+        Some("telkomsel.co.id")
+    ));
+    assert!(!is_mobile_carrier(
+        Some("PT Telekomunikasi Indonesia"),
+        Some("telkom.co.id")
+    ));
+    assert_eq!(
+        classify_connection_type(true, false, false, false, Some("isp")),
+        "Satellite"
+    );
+    assert_eq!(
+        classify_connection_type(false, true, false, false, Some("isp")),
+        "Mobile"
+    );
+    assert_eq!(
+        classify_connection_type(false, false, false, false, Some("isp")),
+        "Residential / ISP"
+    );
+
+    let mut idx = CloudHostingIndex::default();
+    let mut intern = HashMap::new();
+    idx.insert_cidr_with(
+        &mut intern,
+        "20.112.192.0/18",
+        "GitHub",
+        "github.com",
+        None,
+        Some("GitHub Actions"),
+        0,
+    );
+    idx.insert_cidr_with(
+        &mut intern,
+        "20.112.192.0/18",
+        "Microsoft Azure",
+        "azure.microsoft.com",
+        Some("centralus"),
+        Some("AzureCloud.centralus"),
+        2,
+    );
+    idx.insert_cidr_with(
+        &mut intern,
+        "140.82.121.0/24",
+        "GitHub",
+        "github.com",
+        None,
+        Some("GitHub Web"),
+        4,
+    );
+    idx.finalize();
+
+    let az_hit = idx.lookup("20.112.250.133".parse().unwrap()).unwrap();
+    assert_eq!(az_hit.provider.as_deref(), Some("Microsoft Azure"));
+    assert_eq!(az_hit.region.as_deref(), Some("centralus"));
+
+    let gh_hit = idx.lookup("140.82.121.4".parse().unwrap()).unwrap();
+    assert_eq!(gh_hit.provider.as_deref(), Some("GitHub"));
+    assert_eq!(gh_hit.service.as_deref(), Some("GitHub Web"));
 }

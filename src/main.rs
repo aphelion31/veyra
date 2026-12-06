@@ -8,6 +8,7 @@ mod mmdb;
 mod model;
 mod pg_store;
 mod rdap;
+mod rdns;
 mod updater;
 mod upstream;
 
@@ -28,6 +29,7 @@ use crate::http::{AppState, Counters, LookupMode, build_router};
 use crate::mmdb::{MmdbConfig, MmdbEngine};
 use crate::pg_store::{PgStore, UserSelector};
 use crate::rdap::RdapClient;
+use crate::rdns::RdnsClient;
 use crate::updater::{Updater, UpdaterConfig, default_feeds, parse_hhmm};
 use crate::upstream::IpLocateClient;
 
@@ -260,7 +262,7 @@ async fn main() {
 
     let enrich_cfg = EnrichConfig {
         icloud_relay_path: env_path("ICLOUD_RELAY_FILE", Some("./data/icloud-relay.csv")),
-        ipsum_path: env_path("ABUSER_LIST_FILE", Some("./data/ipsum-l3.txt")),
+        ipsum_path: env_path("ABUSER_LIST_FILE", Some("./data/ipsum-l2.txt")),
         tor_exits_path: env_path("TOR_EXITS_FILE", Some("./data/tor-exits.txt")),
         spamhaus_v4_path: env_path("SPAMHAUS_DROP_V4_FILE", Some("./data/spamhaus-drop.txt")),
         spamhaus_v6_path: env_path("SPAMHAUS_DROP_V6_FILE", Some("./data/spamhaus-dropv6.txt")),
@@ -269,6 +271,23 @@ async fn main() {
         geofeed_path: env_path("GEOFEED_FILE", Some("./data/geofeeds.csv")),
         starlink_path: env_path("STARLINK_GEOFEED_FILE", Some("./data/starlink-geofeed.csv")),
         states_csv_path: env_path("ISO_STATES_FILE", Some("./data/states.csv")),
+        open_proxies_path: env_path("OPEN_PROXIES_FILE", Some("./data/open-proxies.txt")),
+        firehol_l2_path: env_path("FIREHOL_L2_FILE", Some("./data/firehol-l2.netset")),
+        blocklist_de_path: env_path("BLOCKLIST_DE_FILE", Some("./data/blocklist-de.txt")),
+        aws_ip_ranges_path: env_path("AWS_IP_RANGES_FILE", Some("./data/aws-ip-ranges.json")),
+        gcp_ip_ranges_path: env_path("GCP_IP_RANGES_FILE", Some("./data/gcp-cloud.json")),
+        gcp_goog_ranges_path: env_path("GCP_GOOG_RANGES_FILE", Some("./data/gcp-goog.json")),
+        azure_v4_path: env_path("AZURE_V4_FILE", Some("./data/azure-servicetags.json")),
+        azure_v6_path: env_path("AZURE_V6_FILE", Some("./data/azure-v6.txt")),
+        cloudflare_v4_path: env_path("CLOUDFLARE_V4_FILE", Some("./data/cloudflare-v4.txt")),
+        cloudflare_v6_path: env_path("CLOUDFLARE_V6_FILE", Some("./data/cloudflare-v6.txt")),
+        fastly_ranges_path: env_path("FASTLY_RANGES_FILE", Some("./data/fastly.json")),
+        github_meta_path: env_path("GITHUB_META_FILE", Some("./data/github-meta.json")),
+        oracle_ranges_path: env_path("ORACLE_RANGES_FILE", Some("./data/oracle-ranges.json")),
+        digitalocean_csv_path: env_path("DIGITALOCEAN_CSV_FILE", Some("./data/digitalocean.csv")),
+        linode_csv_path: env_path("LINODE_CSV_FILE", Some("./data/linode.csv")),
+        vultr_json_path: env_path("VULTR_JSON_FILE", Some("./data/vultr.csv")),
+        hetzner_v4_path: env_path("HETZNER_V4_FILE", Some("./data/hetzner-v4.txt")),
     };
 
     let mmdb = Arc::new(MmdbEngine::open(mmdb_cfg.clone()));
@@ -333,11 +352,18 @@ async fn main() {
         None
     };
 
+    let rdns_enabled = env_bool("RDNS_ENABLED", true);
+    let rdns = rdns_enabled.then(|| {
+        let timeout_ms = env_u64("RDNS_TIMEOUT_MS", 400);
+        Arc::new(RdnsClient::from_env(timeout_ms))
+    });
+
     let require_api_key = env_bool("REQUIRE_API_KEY", false);
     let exempt_cit_routes = env_bool("AUTH_EXEMPT_CIT_ROUTES", false);
     let raw_api_keys = std::env::var("API_KEYS").unwrap_or_default();
 
-    let need_cache = mode == LookupMode::Hybrid || rdap.is_some() || require_api_key;
+    let need_cache =
+        mode == LookupMode::Hybrid || rdap.is_some() || rdns.is_some() || require_api_key;
     let cache = if need_cache {
         let cache_path = env_path("IPLOCATE_CACHE_DB", Some("./data/cache.sqlite"));
         match cache_path {
@@ -450,6 +476,7 @@ async fn main() {
         sso_nonces: Default::default(),
         upstream,
         rdap,
+        rdns,
         updater,
         cors_origin,
         mode,

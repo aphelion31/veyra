@@ -29,7 +29,7 @@ services:
     build:
       context: .
       dockerfile: docker/axum/Dockerfile
-    image: veyra-axum:${VEYRA_VERSION:-1.7.0}
+    image: veyra-axum:${VEYRA_VERSION:-1.8.0}
     pull_policy: build
     restart: unless-stopped
     init: true
@@ -58,7 +58,10 @@ services:
       ASN_DB_FILE: "/data/ip-to-asn.mmdb"
       OPENASN_DB_FILE: "/data/openasn.mmdb"
       ICLOUD_RELAY_FILE: "/data/icloud-relay.csv"
-      ABUSER_LIST_FILE: "/data/ipsum-l3.txt"
+      ABUSER_LIST_FILE: "/data/ipsum-l2.txt"
+      OPEN_PROXIES_FILE: "/data/open-proxies.txt"
+      FIREHOL_L2_FILE: "/data/firehol-l2.netset"
+      BLOCKLIST_DE_FILE: "/data/blocklist-de.txt"
       IANA_ASN1_FILE: "/data/iana-asn-1.csv"
       IANA_ASN2_FILE: "/data/iana-asn-2.csv"
       GEOFEED_FILE: "/data/geofeeds.csv"
@@ -67,6 +70,20 @@ services:
       SPAMHAUS_DROP_V4_FILE: "/data/spamhaus-drop.txt"
       SPAMHAUS_DROP_V6_FILE: "/data/spamhaus-dropv6.txt"
       ISO_STATES_FILE: "/data/states.csv"
+      AWS_IP_RANGES_FILE: "/data/aws-ip-ranges.json"
+      GCP_IP_RANGES_FILE: "/data/gcp-cloud.json"
+      GCP_GOOG_RANGES_FILE: "/data/gcp-goog.json"
+      AZURE_V4_FILE: "/data/azure-servicetags.json"
+      AZURE_V6_FILE: "/data/azure-v6.txt"
+      CLOUDFLARE_V4_FILE: "/data/cloudflare-v4.txt"
+      CLOUDFLARE_V6_FILE: "/data/cloudflare-v6.txt"
+      FASTLY_RANGES_FILE: "/data/fastly.json"
+      GITHUB_META_FILE: "/data/github-meta.json"
+      ORACLE_RANGES_FILE: "/data/oracle-ranges.json"
+      DIGITALOCEAN_CSV_FILE: "/data/digitalocean.csv"
+      LINODE_CSV_FILE: "/data/linode.csv"
+      VULTR_JSON_FILE: "/data/vultr.csv"
+      HETZNER_V4_FILE: "/data/hetzner-v4.txt"
       CORS_ORIGIN: "${CORS_ORIGIN:-*}"
       LOOKUP_MODE: "${LOOKUP_MODE:-auto}"
       IPLOCATE_API_KEY: "${IPLOCATE_API_KEY:-}"
@@ -82,6 +99,8 @@ services:
       ORBIT_MASTER_URL: "${ORBIT_MASTER_URL:-}"
       RDAP_ENABLED: "${RDAP_ENABLED:-true}"
       RDAP_TIMEOUT_MS: "${RDAP_TIMEOUT_MS:-2500}"
+      RDNS_ENABLED: "${RDNS_ENABLED:-true}"
+      RDNS_TIMEOUT_MS: "${RDNS_TIMEOUT_MS:-400}"
       AUTO_UPDATE_ENABLED: "${AUTO_UPDATE_ENABLED:-true}"
       AUTO_UPDATE_AT: "${AUTO_UPDATE_AT:-00:01}"
       AUTO_UPDATE_TZ_OFFSET_HOURS: "${AUTO_UPDATE_TZ_OFFSET_HOURS:-7}"
@@ -107,7 +126,7 @@ services:
     build:
       context: .
       dockerfile: docker/nginx/Dockerfile
-    image: veyra-nginx:${VEYRA_VERSION:-1.7.0}
+    image: veyra-nginx:${VEYRA_VERSION:-1.8.0}
     pull_policy: build
     restart: unless-stopped
     init: true
