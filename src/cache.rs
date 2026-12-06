@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 
 use crate::model::{AbuseInfo, IpLocateResponse};
+use crate::rdap::RdapLookupResult;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRecord {
@@ -39,6 +40,11 @@ impl SqliteCache {
              CREATE TABLE IF NOT EXISTS rdap_cache (
                  net_key TEXT PRIMARY KEY,
                  payload TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS rdns_cache (
+                 ip TEXT PRIMARY KEY,
+                 hostname TEXT NOT NULL,
                  fetched_at INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS api_tokens (
@@ -103,9 +109,25 @@ impl SqliteCache {
         }
     }
 
-    /// Returns `None` on cache miss/expired, or `Some(Option<AbuseInfo>)` on cache hit
-    /// so negative results (blocks without RDAP abuse contact) are also cached cleanly.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_rdap(&self, net_key: &str, ttl_secs: u64) -> Option<Option<AbuseInfo>> {
+        self.get_rdap_full(net_key, ttl_secs).map(|res| res.abuse)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn put_rdap(&self, net_key: &str, abuse: &Option<AbuseInfo>) {
+        self.put_rdap_full(
+            net_key,
+            &RdapLookupResult {
+                abuse: abuse.clone(),
+                ..RdapLookupResult::default()
+            },
+        );
+    }
+
+    /// Returns `None` on cache miss/expired, or `Some(RdapLookupResult)` on cache hit
+    /// (backwards-compatible with legacy `Option<AbuseInfo>` rows).
+    pub fn get_rdap_full(&self, net_key: &str, ttl_secs: u64) -> Option<RdapLookupResult> {
         let now = unix_now();
         let conn = self.conn.lock().ok()?;
         let row: Option<(String, i64)> = conn
@@ -124,17 +146,37 @@ impl SqliteCache {
         if ttl_secs > 0 && now.saturating_sub(fetched_at) > ttl_secs as i64 {
             return None;
         }
-        match serde_json::from_str::<Option<AbuseInfo>>(&payload) {
-            Ok(val) => Some(val),
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            warn!(%net_key, "corrupt sqlite rdap cache json");
+            return None;
+        };
+        if val.is_null() {
+            return Some(RdapLookupResult::default());
+        }
+        if let Some(obj) = val.as_object()
+            && !obj.contains_key("abuse")
+            && (obj.contains_key("email")
+                || obj.contains_key("address")
+                || obj.contains_key("network")
+                || obj.contains_key("phone"))
+            && let Ok(abuse) = serde_json::from_value::<AbuseInfo>(val.clone())
+        {
+            return Some(RdapLookupResult {
+                abuse: Some(abuse),
+                ..RdapLookupResult::default()
+            });
+        }
+        match serde_json::from_value::<RdapLookupResult>(val) {
+            Ok(full) => Some(full),
             Err(e) => {
-                warn!(error = %e, %net_key, "corrupt sqlite rdap cache json");
+                warn!(error = %e, %net_key, "corrupt sqlite rdap cache payload");
                 None
             }
         }
     }
 
-    pub fn put_rdap(&self, net_key: &str, abuse: &Option<AbuseInfo>) {
-        let Ok(payload) = serde_json::to_string(abuse) else {
+    pub fn put_rdap_full(&self, net_key: &str, res: &RdapLookupResult) {
+        let Ok(payload) = serde_json::to_string(res) else {
             return;
         };
         let now = unix_now();
@@ -150,6 +192,61 @@ impl SqliteCache {
         {
             warn!(error = %e, %net_key, "sqlite rdap cache write error");
         }
+    }
+
+    /// Returns `None` on cache miss/expired, or `Some(Option<String>)` for cached PTR responses.
+    pub fn get_rdns(&self, ip: &str, ttl_secs: u64) -> Option<Option<String>> {
+        let now = unix_now();
+        let conn = self.conn.lock().ok()?;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT hostname, fetched_at FROM rdns_cache WHERE ip = ?1",
+                params![ip],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or_else(|e| {
+                warn!(error = %e, %ip, "sqlite rdns cache read error");
+                None
+            });
+
+        let (hostname, fetched_at) = row?;
+        if ttl_secs > 0 && now.saturating_sub(fetched_at) > ttl_secs as i64 {
+            return None;
+        }
+        if hostname.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(hostname))
+        }
+    }
+
+    pub fn put_rdns(&self, ip: &str, hostname: Option<&str>) {
+        let stored = hostname.unwrap_or("");
+        let now = unix_now();
+        if let Ok(conn) = self.conn.lock()
+            && let Err(e) = conn.execute(
+                "INSERT INTO rdns_cache (ip, hostname, fetched_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(ip) DO UPDATE SET
+                   hostname = excluded.hostname,
+                   fetched_at = excluded.fetched_at",
+                params![ip, stored, now],
+            )
+        {
+            warn!(error = %e, %ip, "sqlite rdns cache write error");
+        }
+    }
+
+    pub fn rdns_count(&self) -> u64 {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row("SELECT COUNT(*) FROM rdns_cache", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0)
     }
 
     pub fn count(&self) -> u64 {
@@ -198,6 +295,10 @@ impl SqliteCache {
                 warn!(error = %e, "sqlite rdap_cache prune error");
                 0
             });
+        let _ = conn.execute(
+            "DELETE FROM rdns_cache WHERE fetched_at < ?1",
+            params![cutoff.max(unix_now().saturating_sub(86_400))],
+        );
         (ip_pruned, rdap_pruned)
     }
 

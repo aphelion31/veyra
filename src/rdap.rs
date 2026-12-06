@@ -3,11 +3,24 @@ use std::time::Duration;
 
 use reqwest::Url;
 use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::enrich::Rir;
 use crate::model::AbuseInfo;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdapLookupResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abuse: Option<AbuseInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netname: Option<String>,
+}
 
 pub struct RdapClient {
     http: reqwest::Client,
@@ -24,19 +37,30 @@ impl RdapClient {
         Ok(Self { http })
     }
 
+    #[allow(dead_code)]
     pub async fn lookup_abuse(&self, ip: IpAddr, rir: Option<Rir>) -> Option<AbuseInfo> {
+        self.lookup_full(ip, rir).await.abuse
+    }
+
+    pub async fn lookup_full(&self, ip: IpAddr, rir: Option<Rir>) -> RdapLookupResult {
         let initial_url = match rir {
             Some(r) => r.rdap_ip_url(ip),
             None => format!("https://rdap.org/ip/{ip}"),
         };
-        self.lookup_abuse_url(&initial_url).await
+        self.lookup_url_full(&initial_url).await
     }
 
+    #[allow(dead_code)]
     pub async fn lookup_abuse_url(&self, initial_url: &str) -> Option<AbuseInfo> {
-        let mut current = initial_url.to_owned();
-        let mut fallback: Option<AbuseInfo> = None;
+        self.lookup_url_full(initial_url).await.abuse
+    }
 
-        for _ in 0..4 {
+    pub async fn lookup_url_full(&self, initial_url: &str) -> RdapLookupResult {
+        let mut current = initial_url.to_owned();
+        let mut strict_fallback: Option<RdapLookupResult> = None;
+        let mut lax_fallback: Option<RdapLookupResult> = None;
+
+        for _ in 0..5 {
             let resp = match self
                 .http
                 .get(&current)
@@ -64,11 +88,35 @@ impl RdapClient {
                 {
                     match serde_json::from_slice::<Value>(&bytes) {
                         Ok(json) => {
-                            if let Some(strict) = parse_rdap_abuse_with_mode(&json, true) {
-                                return Some(strict);
-                            }
-                            if fallback.is_none() {
-                                fallback = parse_rdap_abuse_with_mode(&json, false);
+                            let parsed_strict = parse_rdap_full_with_mode(&json, true);
+                            let parsed_lax = if parsed_strict.is_none() {
+                                parse_rdap_full_with_mode(&json, false)
+                            } else {
+                                None
+                            };
+
+                            if status.is_success() {
+                                if let Some(res) = parsed_strict {
+                                    return res;
+                                }
+                                if lax_fallback.is_none() {
+                                    lax_fallback = parsed_lax;
+                                }
+                            } else {
+                                // HTTP 3xx referrals (e.g. ARIN -> APNIC for 1.1.1.1) often include a
+                                // placeholder referral stub in the body; follow Location to the target RIR
+                                // and keep non-stub body only as fallback if the target fails.
+                                if let Some(res) = parsed_strict
+                                    && !is_referral_stub(&res)
+                                    && strict_fallback.is_none()
+                                {
+                                    strict_fallback = Some(res);
+                                } else if let Some(res) = parsed_lax
+                                    && !is_referral_stub(&res)
+                                    && lax_fallback.is_none()
+                                {
+                                    lax_fallback = Some(res);
+                                }
                             }
                         }
                         Err(err) if status.is_success() => {
@@ -93,17 +141,46 @@ impl RdapClient {
             break;
         }
 
-        fallback
+        strict_fallback.or(lax_fallback).unwrap_or_default()
     }
+}
+
+fn is_referral_stub_email(email: &str) -> bool {
+    let lower = email.trim().to_ascii_lowercase();
+    lower.starts_with("search-apnic-not-")
+        || lower.starts_with("search-ripe-not-")
+        || lower.starts_with("search-lacnic-not-")
+        || lower.starts_with("search-afrinic-not-")
+        || lower.contains("-not-arin@")
+}
+
+fn is_referral_stub(res: &RdapLookupResult) -> bool {
+    res.abuse
+        .as_ref()
+        .and_then(|a| a.email.as_deref())
+        .is_some_and(is_referral_stub_email)
 }
 
 #[cfg(test)]
 pub fn parse_rdap_abuse(root: &Value) -> Option<AbuseInfo> {
-    parse_rdap_abuse_with_mode(root, true).or_else(|| parse_rdap_abuse_with_mode(root, false))
+    parse_rdap_full(root).abuse
 }
 
-fn parse_rdap_abuse_with_mode(root: &Value, strict_abuse: bool) -> Option<AbuseInfo> {
+#[cfg(test)]
+pub fn parse_rdap_full(root: &Value) -> RdapLookupResult {
+    parse_rdap_full_with_mode(root, true)
+        .or_else(|| parse_rdap_full_with_mode(root, false))
+        .unwrap_or_default()
+}
+
+fn parse_rdap_full_with_mode(root: &Value, strict_abuse: bool) -> Option<RdapLookupResult> {
     let country_code = root["country"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let netname = root["name"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -115,12 +192,42 @@ fn parse_rdap_abuse_with_mode(root: &Value, strict_abuse: bool) -> Option<AbuseI
     };
 
     let entities = root.get("entities")?;
+
+    let (company_name, company_country) = extract_registrant_org(entities, country_code.as_deref());
+
     let entity = if strict_abuse {
-        find_entity_by_roles(entities, &["abuse"], 0)?
+        find_entity_by_roles(entities, &["abuse"], 0)
     } else {
-        find_entity_by_roles(entities, &["administrative", "technical"], 0)?
+        find_entity_by_roles(entities, &["administrative", "technical"], 0)
     };
 
+    let abuse = entity.and_then(|ent| {
+        parse_entity_abuse(
+            ent,
+            country_code.as_deref(),
+            network.as_deref(),
+            company_name.as_deref(),
+        )
+    });
+
+    if abuse.is_none() && company_name.is_none() {
+        return None;
+    }
+
+    Some(RdapLookupResult {
+        abuse,
+        company_name,
+        company_country,
+        netname,
+    })
+}
+
+fn parse_entity_abuse(
+    entity: &Value,
+    country_code: Option<&str>,
+    network: Option<&str>,
+    registrant_org: Option<&str>,
+) -> Option<AbuseInfo> {
     let vcard = entity
         .get("vcardArray")
         .and_then(|v| v.as_array())
@@ -129,7 +236,7 @@ fn parse_rdap_abuse_with_mode(root: &Value, strict_abuse: bool) -> Option<AbuseI
 
     let mut name: Option<String> = None;
     let mut email: Option<String> = None;
-    let mut email_pref = false;
+    let mut email_rank: u8 = 0;
     let mut address: Option<String> = None;
     let mut phone: Option<String> = None;
 
@@ -162,9 +269,10 @@ fn parse_rdap_abuse_with_mode(root: &Value, strict_abuse: bool) -> Option<AbuseI
                             .and_then(|p| p.get("pref"))
                             .and_then(|v| v.as_str())
                             .is_some();
-                        if email.is_none() || (is_pref && !email_pref) {
+                        let rank = email_priority(s, is_pref);
+                        if email.is_none() || rank > email_rank {
                             email = Some(s.to_owned());
-                            email_pref = is_pref;
+                            email_rank = rank;
                         }
                     }
                 }
@@ -184,12 +292,16 @@ fn parse_rdap_abuse_with_mode(root: &Value, strict_abuse: bool) -> Option<AbuseI
         }
     }
 
-    if name.is_none() {
-        name = entity["handle"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+    if name.as_deref().is_none_or(is_generic_role_name) {
+        if let Some(org) = registrant_org {
+            name = Some(org.to_owned());
+        } else if name.is_none() {
+            name = entity["handle"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
     }
 
     if email.is_none() && address.is_none() && name.is_none() {
@@ -198,12 +310,182 @@ fn parse_rdap_abuse_with_mode(root: &Value, strict_abuse: bool) -> Option<AbuseI
 
     Some(AbuseInfo {
         address,
-        country_code,
+        country_code: country_code.map(str::to_owned),
         email,
         name,
-        network,
+        network: network.map(str::to_owned),
         phone,
     })
+}
+
+fn email_priority(email: &str, is_pref: bool) -> u8 {
+    if is_referral_stub_email(email) {
+        return 0;
+    }
+    let lower = email.to_ascii_lowercase();
+    let local = lower.split('@').next().unwrap_or("");
+    let is_abuse_addr = local == "abuse"
+        || local.starts_with("abuse-")
+        || local.ends_with("-abuse")
+        || local == "trustandsafety"
+        || local == "security";
+    match (is_abuse_addr, is_pref) {
+        (true, true) => 5,
+        (true, false) => 4,
+        (false, true) => 3,
+        (false, false) => 1,
+    }
+}
+
+fn is_generic_role_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "abuse"
+            | "abuse contact"
+            | "abuse department"
+            | "abuse team"
+            | "noc"
+            | "admin"
+            | "administrative"
+            | "technical"
+            | "role"
+            | "hostmaster"
+    )
+}
+
+fn extract_registrant_org(
+    entities: &Value,
+    default_country: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let candidate = find_registrant_org_entity(entities, 0)
+        .or_else(|| find_org_entity(entities, 0))
+        .or_else(|| {
+            find_entity_by_roles(entities, &["registrant"], 0).filter(|e| {
+                !e["handle"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .ends_with("-MNT")
+            })
+        });
+    let Some(entity) = candidate else {
+        return (None, None);
+    };
+
+    let vcard = entity
+        .get("vcardArray")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(1))
+        .and_then(|v| v.as_array());
+
+    let mut fn_name: Option<String> = None;
+    let mut org_name: Option<String> = None;
+    let mut country = default_country.map(str::to_owned);
+
+    if let Some(props) = vcard {
+        for prop in props {
+            let Some(arr) = prop.as_array() else {
+                continue;
+            };
+            let key = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+            let params = arr.get(1);
+            let val = arr.get(3);
+            match key {
+                "fn" if fn_name.is_none() => {
+                    fn_name = val
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_generic_role_name(s))
+                        .map(str::to_owned);
+                }
+                "org" if org_name.is_none() => {
+                    org_name = val
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_generic_role_name(s))
+                        .map(str::to_owned);
+                }
+                "adr" => {
+                    if let Some(cc) = params
+                        .and_then(|p| p.get("cc"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| s.len() == 2)
+                    {
+                        country = Some(cc.to_ascii_uppercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (org_name.or(fn_name), country)
+}
+
+fn is_org_kind(entity: &Value) -> bool {
+    entity
+        .get("vcardArray")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(1))
+        .and_then(|v| v.as_array())
+        .is_some_and(|vcard| {
+            vcard.iter().any(|prop| {
+                prop.as_array().is_some_and(|arr| {
+                    arr.first().and_then(|v| v.as_str()) == Some("kind")
+                        && arr.get(3).and_then(|v| v.as_str()) == Some("org")
+                })
+            })
+        })
+}
+
+fn find_registrant_org_entity(entities: &Value, depth: usize) -> Option<&Value> {
+    if depth >= 4 {
+        return None;
+    }
+    let list = entities.as_array()?;
+    for entity in list {
+        let is_registrant = entity
+            .get("roles")
+            .and_then(|r| r.as_array())
+            .is_some_and(|roles| {
+                roles
+                    .iter()
+                    .filter_map(|r| r.as_str())
+                    .any(|r| r == "registrant")
+            });
+        if is_registrant && is_org_kind(entity) {
+            return Some(entity);
+        }
+    }
+    for entity in list {
+        if let Some(sub) = entity.get("entities")
+            && let Some(found) = find_registrant_org_entity(sub, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_org_entity(entities: &Value, depth: usize) -> Option<&Value> {
+    if depth >= 4 {
+        return None;
+    }
+    let list = entities.as_array()?;
+    for entity in list {
+        if is_org_kind(entity) {
+            return Some(entity);
+        }
+    }
+    for entity in list {
+        if let Some(sub) = entity.get("entities")
+            && let Some(found) = find_org_entity(sub, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn find_entity_by_roles<'a>(

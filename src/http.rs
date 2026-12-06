@@ -25,10 +25,11 @@ use crate::cache::SqliteCache;
 use crate::enrich::EnrichEngine;
 use crate::mmdb::MmdbEngine;
 use crate::model::{
-    AbuseInfo, CitGeoIpResponse, IpLocateResponse, IpRecord, LookupSource, is_bogon, parse_ip,
+    CitGeoIpResponse, IpLocateResponse, IpRecord, LookupSource, is_bogon, parse_ip,
 };
 use crate::pg_store::{PgStore, SessionUser, UserSelector};
-use crate::rdap::RdapClient;
+use crate::rdap::{RdapClient, RdapLookupResult};
+use crate::rdns::RdnsClient;
 use crate::updater::Updater;
 use crate::upstream::IpLocateClient;
 
@@ -48,6 +49,8 @@ pub struct Counters {
     pub hits_bogon: AtomicU64,
     pub hits_rdap_cache: AtomicU64,
     pub hits_rdap_live: AtomicU64,
+    pub hits_rdns_cache: AtomicU64,
+    pub hits_rdns_live: AtomicU64,
 }
 
 pub struct AppState {
@@ -62,12 +65,13 @@ pub struct AppState {
     pub sso_nonces: Mutex<HashMap<String, i64>>,
     pub upstream: Option<Arc<IpLocateClient>>,
     pub rdap: Option<Arc<RdapClient>>,
+    pub rdns: Option<Arc<RdnsClient>>,
     pub updater: Option<Arc<Updater>>,
     pub cors_origin: String,
     pub mode: LookupMode,
     pub cache_ttl_secs: u64,
     pub counters: Counters,
-    pub rdap_inflight: Mutex<HashMap<String, Arc<OnceCell<Option<AbuseInfo>>>>>,
+    pub rdap_inflight: Mutex<HashMap<String, Arc<OnceCell<RdapLookupResult>>>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,6 +79,7 @@ pub struct LookupQuery {
     pub source: Option<String>,
     pub refresh: Option<bool>,
     pub rdap: Option<bool>,
+    pub rdns: Option<bool>,
     pub callback: Option<String>,
 }
 
@@ -892,9 +897,10 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let en = state.enrich.status();
     let cache_entries = state.cache.as_ref().map_or(0, |c| c.count());
     let rdap_entries = state.cache.as_ref().map_or(0, |c| c.rdap_count());
+    let rdns_entries = state.cache.as_ref().map_or(0, |c| c.rdns_count());
     let upd = state.updater.as_ref().map(|u| u.status());
 
-    let mut out = String::with_capacity(1536);
+    let mut out = String::with_capacity(2048);
     let _ = writeln!(
         out,
         "# HELP veyra_requests_total Total IP lookup requests\n# TYPE veyra_requests_total counter\nveyra_requests_total {}\n\
@@ -905,9 +911,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
          veyra_hits_total{{source=\"bogon\"}} {}\n\
          veyra_hits_total{{source=\"rdap_cache\"}} {}\n\
          veyra_hits_total{{source=\"rdap_live\"}} {}\n\
+         veyra_hits_total{{source=\"rdns_cache\"}} {}\n\
+         veyra_hits_total{{source=\"rdns_live\"}} {}\n\
          # HELP veyra_cache_entries Cached entries in SQLite\n# TYPE veyra_cache_entries gauge\n\
          veyra_cache_entries {}\n\
          veyra_rdap_cache_entries {}\n\
+         veyra_rdns_cache_entries {}\n\
          # HELP veyra_db_loaded Whether local database is memory-mapped (1=yes,0=no)\n# TYPE veyra_db_loaded gauge\n\
          veyra_db_loaded{{db=\"city\"}} {}\n\
          veyra_db_loaded{{db=\"ip2location_bin\"}} {}\n\
@@ -920,11 +929,15 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
          veyra_feed_entries{{feed=\"geofeed_v6\"}} {}\n\
          veyra_feed_entries{{feed=\"starlink\"}} {}\n\
          veyra_feed_entries{{feed=\"tor_exits\"}} {}\n\
+         veyra_feed_entries{{feed=\"open_proxies\"}} {}\n\
          veyra_feed_entries{{feed=\"ipsum_abusers\"}} {}\n\
+         veyra_feed_entries{{feed=\"firehol_v4\"}} {}\n\
+         veyra_feed_entries{{feed=\"blocklist_de\"}} {}\n\
          veyra_feed_entries{{feed=\"spamhaus_v4\"}} {}\n\
          veyra_feed_entries{{feed=\"spamhaus_v6\"}} {}\n\
          veyra_feed_entries{{feed=\"icloud_relay_v4\"}} {}\n\
          veyra_feed_entries{{feed=\"icloud_relay_v6\"}} {}\n\
+         veyra_feed_entries{{feed=\"cloud_hosting\"}} {}\n\
          veyra_feed_entries{{feed=\"iso_subdivisions\"}} {}",
         state.counters.requests_total.load(Ordering::Relaxed),
         state.counters.hits_cache.load(Ordering::Relaxed),
@@ -933,8 +946,11 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
         state.counters.hits_bogon.load(Ordering::Relaxed),
         state.counters.hits_rdap_cache.load(Ordering::Relaxed),
         state.counters.hits_rdap_live.load(Ordering::Relaxed),
+        state.counters.hits_rdns_cache.load(Ordering::Relaxed),
+        state.counters.hits_rdns_live.load(Ordering::Relaxed),
         cache_entries,
         rdap_entries,
+        rdns_entries,
         u8::from(dbs.city_loaded),
         u8::from(dbs.ip2location_bin_loaded),
         u8::from(dbs.fallback_city_loaded),
@@ -945,11 +961,15 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
         en.geofeed_v6_entries,
         en.starlink_entries,
         en.tor_exit_ips,
+        en.open_proxy_ips,
         en.abuser_ips,
+        en.firehol_v4_ranges,
+        en.blocklist_de_ips,
         en.spamhaus_v4_ranges,
         en.spamhaus_v6_ranges,
         en.icloud_relay_v4_ranges,
         en.icloud_relay_v6_ranges,
+        en.cloud_hosting_ranges,
         en.iso_subdivisions,
     );
 
@@ -980,6 +1000,7 @@ async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
     let enrich = state.enrich.status();
     let cache_entries = state.cache.as_ref().map(|c| c.count());
     let rdap_cache_entries = state.cache.as_ref().map(|c| c.rdap_count());
+    let rdns_cache_entries = state.cache.as_ref().map(|c| c.rdns_count());
     let remaining = state.upstream.as_ref().and_then(|u| u.remaining());
     let reset = state.upstream.as_ref().and_then(|u| u.reset_at());
     let updater = state.updater.as_ref().map(|u| u.status());
@@ -995,6 +1016,8 @@ async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
         "api_tokens": state.cache.as_ref().map(|c| c.token_count()),
         "rdap_enabled": state.rdap.is_some(),
         "rdap_cache_entries": rdap_cache_entries,
+        "rdns_enabled": state.rdns.is_some(),
+        "rdns_cache_entries": rdns_cache_entries,
         "updater": updater,
         "counters": {
             "requests_total": state.counters.requests_total.load(Ordering::Relaxed),
@@ -1004,6 +1027,8 @@ async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "hits_bogon": state.counters.hits_bogon.load(Ordering::Relaxed),
             "hits_rdap_cache": state.counters.hits_rdap_cache.load(Ordering::Relaxed),
             "hits_rdap_live": state.counters.hits_rdap_live.load(Ordering::Relaxed),
+            "hits_rdns_cache": state.counters.hits_rdns_cache.load(Ordering::Relaxed),
+            "hits_rdns_live": state.counters.hits_rdns_live.load(Ordering::Relaxed),
         },
         "iplocate_configured": state.upstream.is_some(),
         "iplocate_ratelimit_remaining": remaining,
@@ -1189,8 +1214,26 @@ async fn iplocate_field(
     } else {
         let force_local = is_force_local(&query);
         let force_refresh = query.refresh.unwrap_or(false);
-        let allow_rdap = field_name == "abuse_email" && allow_rdap_for(&query);
-        let Some((record, src)) = resolve(&state, ip, force_local, force_refresh, allow_rdap).await
+        let allow_rdap = matches!(
+            field_name,
+            "abuse_email"
+                | "abuse_name"
+                | "abuse_address"
+                | "abuse_phone"
+                | "abuse_network"
+                | "company"
+                | "asn_netname"
+        ) && allow_rdap_for(&query);
+        let allow_rdns = field_name == "hostname" && allow_rdns_for(&query);
+        let Some((record, src)) = resolve_with_options(
+            &state,
+            ip,
+            force_local,
+            force_refresh,
+            allow_rdap,
+            allow_rdns,
+        )
+        .await
         else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -1212,7 +1255,10 @@ async fn iplocate_field(
 fn is_supported_field(field: &str) -> bool {
     matches!(
         field,
-        "ip" | "country"
+        "ip" | "ip_version"
+            | "decimal"
+            | "hostname"
+            | "country"
             | "country_code"
             | "continent"
             | "city"
@@ -1226,12 +1272,20 @@ fn is_supported_field(field: &str) -> bool {
             | "is_eu"
             | "is_anycast"
             | "is_satellite"
+            | "is_mobile"
+            | "connection_type"
             | "asn"
             | "asn_name"
+            | "asn_netname"
             | "asn_route"
             | "asn_type"
             | "asn_rir"
             | "company"
+            | "hosting_provider"
+            | "hosting_service"
+            | "hosting_region"
+            | "hosting_network"
+            | "is_anonymous"
             | "is_vpn"
             | "is_proxy"
             | "is_tor"
@@ -1240,12 +1294,19 @@ fn is_supported_field(field: &str) -> bool {
             | "is_bogon"
             | "is_icloud_relay"
             | "abuse_email"
+            | "abuse_name"
+            | "abuse_address"
+            | "abuse_phone"
+            | "abuse_network"
     )
 }
 
 fn extract_single_field(loc: &IpLocateResponse, field: &str) -> Option<String> {
     match field {
         "ip" => Some(loc.ip.clone()),
+        "ip_version" => loc.ip_version.map(|v| v.to_string()),
+        "decimal" => loc.decimal.clone(),
+        "hostname" => loc.hostname.clone(),
         "country" => loc.country.clone(),
         "country_code" => loc.country_code.clone(),
         "continent" => loc.continent.clone(),
@@ -1260,12 +1321,20 @@ fn extract_single_field(loc: &IpLocateResponse, field: &str) -> Option<String> {
         "is_eu" => Some(loc.is_eu.to_string()),
         "is_anycast" => Some(loc.is_anycast.to_string()),
         "is_satellite" => Some(loc.is_satellite.to_string()),
+        "is_mobile" => Some(loc.is_mobile.to_string()),
+        "connection_type" => loc.connection_type.clone(),
         "asn" => loc.asn.as_ref().and_then(|a| a.asn.clone()),
         "asn_name" => loc.asn.as_ref().and_then(|a| a.name.clone()),
+        "asn_netname" => loc.asn.as_ref().and_then(|a| a.netname.clone()),
         "asn_route" => loc.asn.as_ref().and_then(|a| a.route.clone()),
         "asn_type" => loc.asn.as_ref().and_then(|a| a.asn_type.clone()),
         "asn_rir" => loc.asn.as_ref().and_then(|a| a.rir.clone()),
         "company" => loc.company.as_ref().and_then(|c| c.name.clone()),
+        "hosting_provider" => loc.hosting.as_ref().and_then(|h| h.provider.clone()),
+        "hosting_service" => loc.hosting.as_ref().and_then(|h| h.service.clone()),
+        "hosting_region" => loc.hosting.as_ref().and_then(|h| h.region.clone()),
+        "hosting_network" => loc.hosting.as_ref().and_then(|h| h.network.clone()),
+        "is_anonymous" => Some(loc.privacy.is_anonymous.to_string()),
         "is_vpn" => Some(loc.privacy.is_vpn.to_string()),
         "is_proxy" => Some(loc.privacy.is_proxy.to_string()),
         "is_tor" => Some(loc.privacy.is_tor.to_string()),
@@ -1274,6 +1343,10 @@ fn extract_single_field(loc: &IpLocateResponse, field: &str) -> Option<String> {
         "is_bogon" => Some(loc.privacy.is_bogon.to_string()),
         "is_icloud_relay" => Some(loc.privacy.is_icloud_relay.to_string()),
         "abuse_email" => loc.abuse.as_ref().and_then(|a| a.email.clone()),
+        "abuse_name" => loc.abuse.as_ref().and_then(|a| a.name.clone()),
+        "abuse_address" => loc.abuse.as_ref().and_then(|a| a.address.clone()),
+        "abuse_phone" => loc.abuse.as_ref().and_then(|a| a.phone.clone()),
+        "abuse_network" => loc.abuse.as_ref().and_then(|a| a.network.clone()),
         _ => None,
     }
 }
@@ -1293,6 +1366,7 @@ async fn iplocate_bulk(
     let force_local = is_force_local(&query);
     let force_refresh = query.refresh.unwrap_or(false);
     let allow_rdap = allow_rdap_for(&query);
+    let allow_rdns = allow_rdns_for(&query);
 
     let mut parsed = Vec::with_capacity(ips.len());
     let mut seen_public = HashSet::with_capacity(ips.len());
@@ -1329,9 +1403,16 @@ async fn iplocate_bulk(
     let state_ref = &*state;
     let resolved: HashMap<IpAddr, IpLocateResponse> = stream::iter(unique_public)
         .map(|ip| async move {
-            resolve(state_ref, ip, force_local, force_refresh, allow_rdap)
-                .await
-                .map(|(record, _)| (ip, record.locate))
+            resolve_with_options(
+                state_ref,
+                ip,
+                force_local,
+                force_refresh,
+                allow_rdap,
+                allow_rdns,
+            )
+            .await
+            .map(|(record, _)| (ip, record.locate))
         })
         .buffer_unordered(MAX_BULK_CONCURRENCY)
         .filter_map(std::future::ready)
@@ -1362,7 +1443,16 @@ async fn iplocate_for_ip(state: &AppState, ip: IpAddr, query: &LookupQuery) -> R
         let force_local = is_force_local(query);
         let force_refresh = query.refresh.unwrap_or(false);
         let allow_rdap = allow_rdap_for(query);
-        let Some((record, src)) = resolve(state, ip, force_local, force_refresh, allow_rdap).await
+        let allow_rdns = allow_rdns_for(query);
+        let Some((record, src)) = resolve_with_options(
+            state,
+            ip,
+            force_local,
+            force_refresh,
+            allow_rdap,
+            allow_rdns,
+        )
+        .await
         else {
             return (
                 StatusCode::NOT_FOUND,
@@ -1412,6 +1502,17 @@ pub async fn resolve(
     force_refresh: bool,
     allow_rdap: bool,
 ) -> Option<(IpRecord, LookupSource)> {
+    resolve_with_options(state, ip, force_local, force_refresh, allow_rdap, false).await
+}
+
+pub async fn resolve_with_options(
+    state: &AppState,
+    ip: IpAddr,
+    force_local: bool,
+    force_refresh: bool,
+    allow_rdap: bool,
+    allow_rdns: bool,
+) -> Option<(IpRecord, LookupSource)> {
     state
         .counters
         .requests_total
@@ -1445,10 +1546,15 @@ pub async fn resolve(
 
     if let Some(mut local) = state.mmdb.lookup(ip, &state.enrich) {
         state.counters.hits_mmdb.fetch_add(1, Ordering::Relaxed);
-        if allow_rdap
-            && local.locate.abuse.is_none()
-            && let Some(rdap) = state.rdap.as_ref()
-        {
+
+        let want_rdap = allow_rdap && local.locate.abuse.is_none() && state.rdap.is_some();
+        let want_rdns = allow_rdns && local.locate.hostname.is_none() && state.rdns.is_some();
+
+        let rdap_fut = async {
+            if !want_rdap {
+                return None;
+            }
+            let rdap = state.rdap.as_ref()?;
             let net_key = local
                 .locate
                 .asn
@@ -1456,73 +1562,161 @@ pub async fn resolve(
                 .and_then(|a| a.route.clone())
                 .unwrap_or_else(|| ip_key.clone());
 
-            let cached_abuse = if !force_refresh {
+            let cached = if !force_refresh {
                 state
                     .cache
                     .as_ref()
-                    .and_then(|c| c.get_rdap(&net_key, state.cache_ttl_secs))
+                    .and_then(|c| c.get_rdap_full(&net_key, state.cache_ttl_secs))
             } else {
                 None
             };
 
-            if let Some(abuse_opt) = cached_abuse {
+            if let Some(res) = cached {
                 state
                     .counters
                     .hits_rdap_cache
                     .fetch_add(1, Ordering::Relaxed);
-                local.locate.abuse = abuse_opt;
-            } else {
-                let mut guard = {
-                    let mut map = state.rdap_inflight.lock().expect("rdap_inflight poisoned");
-                    let cell = Arc::clone(
-                        map.entry(net_key.clone())
-                            .or_insert_with(|| Arc::new(OnceCell::new())),
-                    );
-                    RdapInflightGuard {
-                        inflight: &state.rdap_inflight,
-                        key: Some(net_key.clone()),
-                        cell,
-                    }
-                };
-                let mut ran_live = false;
-                let abuse_opt = guard
-                    .cell
-                    .get_or_init(|| async {
-                        ran_live = true;
-                        let res = rdap.lookup_abuse(ip, local.rir).await;
-                        if let Some(cache) = state.cache.as_ref() {
-                            cache.put_rdap(&net_key, &res);
-                        }
-                        res
-                    })
-                    .await
-                    .clone();
-                if let Ok(mut map) = state.rdap_inflight.lock()
-                    && map
-                        .get(&net_key)
-                        .is_some_and(|c| Arc::ptr_eq(c, &guard.cell))
-                {
-                    map.remove(&net_key);
-                }
-                guard.key = None;
-                if ran_live {
-                    state
-                        .counters
-                        .hits_rdap_live
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    state
-                        .counters
-                        .hits_rdap_cache
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                local.locate.abuse = abuse_opt;
+                return Some(res);
             }
+
+            let mut guard = {
+                let mut map = state.rdap_inflight.lock().expect("rdap_inflight poisoned");
+                let cell = Arc::clone(
+                    map.entry(net_key.clone())
+                        .or_insert_with(|| Arc::new(OnceCell::new())),
+                );
+                RdapInflightGuard {
+                    inflight: &state.rdap_inflight,
+                    key: Some(net_key.clone()),
+                    cell,
+                }
+            };
+            let mut ran_live = false;
+            let res = guard
+                .cell
+                .get_or_init(|| async {
+                    ran_live = true;
+                    let r = rdap.lookup_full(ip, local.rir).await;
+                    if let Some(cache) = state.cache.as_ref() {
+                        cache.put_rdap_full(&net_key, &r);
+                    }
+                    r
+                })
+                .await
+                .clone();
+            if let Ok(mut map) = state.rdap_inflight.lock()
+                && map
+                    .get(&net_key)
+                    .is_some_and(|c| Arc::ptr_eq(c, &guard.cell))
+            {
+                map.remove(&net_key);
+            }
+            guard.key = None;
+            if ran_live {
+                state
+                    .counters
+                    .hits_rdap_live
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                state
+                    .counters
+                    .hits_rdap_cache
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Some(res)
+        };
+
+        let rdns_fut = async {
+            if !want_rdns {
+                return None;
+            }
+            let rdns = state.rdns.as_ref()?;
+            let cached = if !force_refresh {
+                state
+                    .cache
+                    .as_ref()
+                    .and_then(|c| c.get_rdns(&ip_key, 86_400))
+            } else {
+                None
+            };
+            if let Some(host_opt) = cached {
+                state
+                    .counters
+                    .hits_rdns_cache
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(host_opt);
+            }
+            let host_opt = rdns.lookup_ptr(ip).await;
+            if let Some(cache) = state.cache.as_ref() {
+                cache.put_rdns(&ip_key, host_opt.as_deref());
+            }
+            state
+                .counters
+                .hits_rdns_live
+                .fetch_add(1, Ordering::Relaxed);
+            Some(host_opt)
+        };
+
+        let (rdap_res, rdns_res) = tokio::join!(rdap_fut, rdns_fut);
+        if let Some(res) = rdap_res {
+            apply_rdap_result(&mut local, res);
+        }
+        if let Some(host_opt) = rdns_res {
+            local.locate.hostname = host_opt;
         }
         return Some((local, LookupSource::Mmdb));
     }
 
     None
+}
+
+fn apply_rdap_result(local: &mut IpRecord, res: RdapLookupResult) {
+    local.locate.abuse = res.abuse;
+    if let Some(netname) = res.netname
+        && let Some(asn) = local.locate.asn.as_mut()
+        && asn.netname.as_deref().is_none_or(str::is_empty)
+    {
+        asn.netname = Some(netname);
+    }
+    if let Some(org_name) = res.company_name {
+        match local.locate.company.as_mut() {
+            Some(comp) => {
+                let same_brand = comp
+                    .name
+                    .as_deref()
+                    .is_some_and(|old| same_org_brand(old, &org_name));
+                if !same_brand {
+                    comp.domain = None;
+                }
+                comp.name = Some(org_name);
+                if let Some(cc) = res.company_country {
+                    comp.country_code = Some(cc);
+                }
+            }
+            None => {
+                local.locate.company = Some(crate::model::CompanyInfo {
+                    name: Some(org_name),
+                    domain: None,
+                    country_code: res
+                        .company_country
+                        .or_else(|| local.locate.country_code.clone()),
+                    company_type: local.locate.asn.as_ref().and_then(|a| a.asn_type.clone()),
+                });
+            }
+        }
+    }
+}
+
+fn same_org_brand(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    !na.is_empty() && !nb.is_empty() && (na.contains(&nb) || nb.contains(&na))
 }
 
 fn is_force_local(query: &LookupQuery) -> bool {
@@ -1534,6 +1728,16 @@ fn is_force_local(query: &LookupQuery) -> bool {
 
 fn allow_rdap_for(query: &LookupQuery) -> bool {
     if query.rdap == Some(false) {
+        return false;
+    }
+    !query
+        .source
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("mmdb"))
+}
+
+fn allow_rdns_for(query: &LookupQuery) -> bool {
+    if query.rdns == Some(false) {
         return false;
     }
     !query
@@ -1609,9 +1813,9 @@ fn set_opt_hdr(headers: &mut HeaderMap, name: &'static str, value: Option<&str>)
 }
 
 struct RdapInflightGuard<'a> {
-    inflight: &'a Mutex<HashMap<String, Arc<OnceCell<Option<AbuseInfo>>>>>,
+    inflight: &'a Mutex<HashMap<String, Arc<OnceCell<RdapLookupResult>>>>,
     key: Option<String>,
-    cell: Arc<OnceCell<Option<AbuseInfo>>>,
+    cell: Arc<OnceCell<RdapLookupResult>>,
 }
 
 impl Drop for RdapInflightGuard<'_> {

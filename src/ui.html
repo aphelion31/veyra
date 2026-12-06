@@ -460,6 +460,10 @@ function kvRow(k, v) {
   return `<div class="k">${escHtml(k)}</div><div class="v">${escHtml(v)}</div>`;
 }
 
+function kvHtmlRow(k, html) {
+  return `<div class="k">${escHtml(k)}</div><div class="v">${html}</div>`;
+}
+
 function applyTheme(theme) {
   const next = theme === 'dark' ? 'dark' : 'light';
   document.documentElement.setAttribute('data-theme', next);
@@ -688,32 +692,45 @@ async function runLookup(ip) {
   }
 
   const asn = lastLocate.asn || {};
+  const comp = lastLocate.company || {};
+  const host = lastLocate.hosting || {};
   const ab = lastLocate.abuse || {};
-  $('lookupMeta').textContent = `source=${srcHdr} · elapsed=${elapsedMs} ms · route=${asn.route || 'n/a'}`;
+  $('lookupMeta').textContent = `source=${srcHdr} · elapsed=${elapsedMs} ms · route=${asn.route || 'n/a'} · type=${lastLocate.connection_type || 'n/a'}`;
+
+  const coordsHtml = (lastLocate.latitude != null && lastLocate.longitude != null)
+    ? `${escHtml(`${lastLocate.latitude}, ${lastLocate.longitude}`)} · <a href="https://www.openstreetmap.org/?mlat=${encodeURIComponent(lastLocate.latitude)}&amp;mlon=${encodeURIComponent(lastLocate.longitude)}#map=12/${encodeURIComponent(lastLocate.latitude)}/${encodeURIComponent(lastLocate.longitude)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">OpenStreetMap ↗</a>`
+    : '—';
 
   $('geoBox').innerHTML = [
-    kvRow('ip', lastLocate.ip),
-    kvRow('country', `${lastLocate.country || '—'} (${lastLocate.country_code || '—'})`),
-    kvRow('city', [lastLocate.city, lastLocate.subdivision, lastLocate.postal_code].filter(Boolean).join(', ')),
-    kvRow('coords', lastLocate.latitude != null ? `${lastLocate.latitude}, ${lastLocate.longitude}` : null),
+    kvRow('ip / version', `${lastLocate.ip || '—'} · IPv${lastLocate.ip_version || '?'}`),
+    kvRow('decimal', lastLocate.decimal),
+    kvRow('hostname (PTR)', lastLocate.hostname),
+    kvRow('country / eu', `${lastLocate.country || '—'} (${lastLocate.country_code || '—'})${lastLocate.is_eu ? ' · EU' : ''}`),
+    kvRow('continent', lastLocate.continent),
+    kvRow('city / region', [lastLocate.city, lastLocate.subdivision, lastLocate.postal_code].filter(Boolean).join(', ')),
+    kvHtmlRow('coords', coordsHtml),
     kvRow('time_zone', lastLocate.time_zone),
-    kvRow('currency', [lastLocate.currency_code, lastLocate.calling_code ? `+${lastLocate.calling_code}` : null].filter(Boolean).join(' · ')),
+    kvRow('currency / dial', [lastLocate.currency_code, lastLocate.calling_code ? `+${lastLocate.calling_code}` : null].filter(Boolean).join(' · ')),
   ].join('');
 
   $('asnBox').innerHTML = [
-    kvRow('asn', asn.asn),
-    kvRow('org', asn.name),
-    kvRow('route', asn.route),
-    kvRow('domain', asn.domain),
-    kvRow('type / rir', [asn.type, asn.rir].filter(Boolean).join(' · ')),
-    kvRow('abuse', [ab.name, ab.email, ab.network].filter(Boolean).join(' · ')),
+    kvRow('asn / netname', [asn.asn, asn.netname].filter(Boolean).join(' · ')),
+    kvRow('asn org', asn.name),
+    kvRow('route / domain', [asn.route, asn.domain].filter(Boolean).join(' · ')),
+    kvRow('type / rir', [asn.type, asn.rir, lastLocate.connection_type].filter(Boolean).join(' · ')),
+    kvRow('company', [comp.name, comp.domain, comp.country_code, comp.type].filter(Boolean).join(' · ')),
+    kvRow('cloud hosting', [host.provider, host.service, host.region, host.network].filter(Boolean).join(' · ')),
+    kvRow('abuse contact', [ab.name, ab.email, ab.phone].filter(Boolean).join(' · ')),
+    kvRow('abuse net / addr', [ab.network, ab.country_code, ab.address].filter(Boolean).join(' · ')),
   ].join('');
 
   const p = lastLocate.privacy || {};
   const badges = [
     ['is_hosting', p.is_hosting, 'info'],
+    ['is_mobile', lastLocate.is_mobile, 'info'],
     ['is_satellite', lastLocate.is_satellite, 'info'],
     ['is_anycast', lastLocate.is_anycast, 'ok'],
+    ['is_anonymous', p.is_anonymous, 'bad'],
     ['is_vpn', p.is_vpn, 'bad'],
     ['is_proxy', p.is_proxy, 'bad'],
     ['is_tor', p.is_tor, 'bad'],
@@ -783,6 +800,7 @@ async function loadStats() {
     ['Total Requests', (cnt.requests_total || 0).toLocaleString()],
     ['SQLite Cache', lastStats.cache_entries ?? 0],
     ['RDAP CIDR Cache', lastStats.rdap_cache_entries ?? 0],
+    ['rDNS PTR Cache', lastStats.rdns_cache_entries ?? 0],
     ['Daily Updater', u.schedule || 'disabled'],
   ].map(([l, v]) => `<div class="kpi"><div class="lbl">${escHtml(l)}</div><div class="val">${escHtml(v)}</div></div>`).join('');
 
@@ -797,10 +815,13 @@ async function loadStats() {
 
   $('feedGrid').innerHTML = [
     kvRow('GeoFeed v4 / v6', `${(en.geofeed_v4_entries || 0).toLocaleString()} / ${(en.geofeed_v6_entries || 0).toLocaleString()}`),
+    kvRow('Cloud Hosting CIDRs', (en.cloud_hosting_ranges || 0).toLocaleString()),
     kvRow('Starlink CSV', (en.starlink_entries || 0).toLocaleString()),
     kvRow('ISO Subdivisions', (en.iso_subdivisions || 0).toLocaleString()),
     kvRow('Tor Exits', (en.tor_exit_ips || 0).toLocaleString()),
-    kvRow('IPSum L3', (en.abuser_ips || 0).toLocaleString()),
+    kvRow('Open Proxies', (en.open_proxy_ips || 0).toLocaleString()),
+    kvRow('IPSum L2', (en.abuser_ips || 0).toLocaleString()),
+    kvRow('FireHOL L2 / Blocklist.de', `${(en.firehol_v4_ranges || 0).toLocaleString()} / ${(en.blocklist_de_ips || 0).toLocaleString()}`),
     kvRow('Spamhaus v4/v6', `${en.spamhaus_v4_ranges || 0} / ${en.spamhaus_v6_ranges || 0}`),
     kvRow('iCloud Relay v4/v6', `${en.icloud_relay_v4_ranges || 0} / ${en.icloud_relay_v6_ranges || 0}`),
   ].join('');
@@ -810,6 +831,8 @@ async function loadStats() {
     kvRow('hits_cache', cnt.hits_cache ?? 0),
     kvRow('hits_rdap_live', cnt.hits_rdap_live ?? 0),
     kvRow('hits_rdap_cache', cnt.hits_rdap_cache ?? 0),
+    kvRow('hits_rdns_live', cnt.hits_rdns_live ?? 0),
+    kvRow('hits_rdns_cache', cnt.hits_rdns_cache ?? 0),
     kvRow('hits_bogon', cnt.hits_bogon ?? 0),
     kvRow('hits_iplocate', cnt.hits_iplocate ?? 0),
   ].join('');

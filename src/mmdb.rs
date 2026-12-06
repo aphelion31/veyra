@@ -9,12 +9,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{info, warn};
 
 use crate::enrich::{
-    EnrichEngine, classify_hosting_and_type, is_satellite_asn, timezone_from_coords,
+    EnrichEngine, classify_connection_type, classify_hosting_and_type, is_mobile_carrier,
+    is_satellite_asn, timezone_from_coords,
 };
 use crate::ip2loc::Ip2LocReader;
 use crate::model::{
-    AsnInfo, CompanyInfo, IpLocateResponse, IpRecord, PrivacyInfo, continent_code_to_name,
-    country_meta, format_asn_string, parse_asn_number,
+    AsnInfo, CompanyInfo, HostingInfo, IpLocateResponse, IpRecord, PrivacyInfo,
+    continent_code_to_name, country_meta, format_asn_string, ip_to_decimal, ip_version_of,
+    parse_asn_number,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -333,11 +335,16 @@ fn extract_city(rec: FlexibleCityRecord) -> ExtractedCity {
 
     let mut privacy = PrivacyInfo::default();
     if let Some(px) = rec.proxy {
-        privacy.is_proxy = px.is_proxy;
+        privacy.is_hosting = px.is_hosting || px.is_cdn;
+        // Merged-IP.mmdb flags cloud datacenters and CDNs under proxy.is_proxy;
+        // only preserve proxy when it is NOT already a hosting/CDN network.
+        privacy.is_proxy = px.is_proxy && !px.is_hosting && !px.is_cdn;
         privacy.is_vpn = px.is_vpn;
         privacy.is_tor = px.is_tor;
-        privacy.is_hosting = px.is_hosting;
-        privacy.is_anonymous = px.is_anonymous || px.is_proxy || px.is_vpn || px.is_tor;
+        privacy.is_anonymous = px.is_vpn
+            || px.is_tor
+            || privacy.is_proxy
+            || (px.is_anonymous && !px.is_hosting && !px.is_cdn);
         if px.is_cdn {
             is_anycast = true;
         }
@@ -889,31 +896,64 @@ impl MmdbEngine {
             return None;
         }
 
-        // Apply open enrichment: iCloud Relay, Tor Exits, IPSum/Spamhaus abuser, Satellite ASN, IANA RIR.
+        // Apply open enrichment: iCloud Relay, Open Proxies, Tor Exits, IPSum/FireHOL/Blocklist/Spamhaus abuser, Satellite ASN, Cloud Hosting, IANA RIR.
         privacy.is_icloud_relay |= enrich.is_icloud_relay(ip);
+        privacy.is_proxy |= enrich.is_open_proxy(ip);
         privacy.is_tor |= enrich.is_tor_exit(ip);
         privacy.is_abuser |= enrich.is_abuser(ip);
         is_satellite |= asn_number.is_some_and(is_satellite_asn);
 
+        let cloud_hosting = enrich.lookup_cloud_hosting(ip);
         let (classified_hosting, classified_type) = classify_hosting_and_type(
             asn_org.as_deref().or(organization.as_deref()),
             asn_domain.as_deref(),
             openasn_category.as_deref(),
-            openasn_hosting || privacy.is_hosting,
+            openasn_hosting || privacy.is_hosting || cloud_hosting.is_some(),
         );
         if classified_hosting
+            || cloud_hosting.is_some()
             || asn_type_raw
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case("hosting"))
         {
             privacy.is_hosting = true;
         }
-        privacy.is_anonymous |=
+        // Recompute is_anonymous cleanly (without datacenter/CDN false positives from Merged-IP).
+        privacy.is_anonymous =
             privacy.is_proxy || privacy.is_vpn || privacy.is_tor || privacy.is_icloud_relay;
+
+        let is_mobile = is_mobile_carrier(
+            asn_org.as_deref().or(organization.as_deref()),
+            asn_domain.as_deref(),
+        );
 
         let rir_enum = enrich.lookup_rir(asn_number, asn_cc.as_deref().or(country_code.as_deref()));
         let final_rir = asn_rir_raw.or_else(|| rir_enum.map(|r| r.as_str().to_owned()));
-        let final_type = asn_type_raw.or_else(|| classified_type.map(str::to_owned));
+        let mut final_type = asn_type_raw.or_else(|| classified_type.map(str::to_owned));
+        if is_satellite || is_mobile {
+            final_type = Some("isp".to_owned());
+        }
+
+        let hosting = cloud_hosting.or_else(|| {
+            (privacy.is_hosting || final_type.as_deref() == Some("hosting")).then(|| HostingInfo {
+                provider: asn_org.clone().or_else(|| organization.clone()),
+                domain: asn_domain.clone(),
+                network: asn_route.clone(),
+                region: None,
+                service: Some("Hosting / VPS".to_owned()),
+            })
+        });
+
+        let connection_type = Some(
+            classify_connection_type(
+                is_satellite,
+                is_mobile,
+                privacy.is_hosting,
+                is_anycast,
+                final_type.as_deref(),
+            )
+            .to_owned(),
+        );
 
         let asn_info =
             (asn_number.is_some() || asn_org.is_some() || asn_route.is_some()).then(|| AsnInfo {
@@ -966,6 +1006,9 @@ impl MmdbEngine {
 
         let locate = IpLocateResponse {
             ip: ip.to_string(),
+            ip_version: Some(ip_version_of(ip)),
+            decimal: Some(ip_to_decimal(ip)),
+            hostname: None,
             country: country_name,
             country_code,
             is_eu,
@@ -986,10 +1029,13 @@ impl MmdbEngine {
                 .map(str::to_owned),
             is_anycast,
             is_satellite,
+            is_mobile,
+            connection_type,
             asn: asn_info,
             privacy,
             company,
             abuse: None,
+            hosting,
         };
 
         Some(IpRecord {
