@@ -29,7 +29,7 @@ services:
     build:
       context: .
       dockerfile: docker/axum/Dockerfile
-    image: veyra-axum:${VEYRA_VERSION:-1.8.1}
+    image: veyra-axum:${VEYRA_VERSION:-1.8.2}
     pull_policy: build
     restart: unless-stopped
     init: true
@@ -39,7 +39,7 @@ services:
       - /home/circleit:rw,noexec,nosuid,size=16m,uid=1001,gid=1001,mode=700
     cap_drop: [ALL]
     pids_limit: 128
-    mem_limit: 256m
+    mem_limit: 384m
     security_opt:
       - no-new-privileges:true
     depends_on:
@@ -126,7 +126,7 @@ services:
     build:
       context: .
       dockerfile: docker/nginx/Dockerfile
-    image: veyra-nginx:${VEYRA_VERSION:-1.8.1}
+    image: veyra-nginx:${VEYRA_VERSION:-1.8.2}
     pull_policy: build
     restart: unless-stopped
     init: true
