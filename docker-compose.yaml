@@ -39,7 +39,7 @@ services:
       - /home/circleit:rw,noexec,nosuid,size=16m,uid=1001,gid=1001,mode=700
     cap_drop: [ALL]
     pids_limit: 128
-    mem_limit: 256m
+    mem_limit: 384m
     security_opt:
       - no-new-privileges:true
     depends_on:
