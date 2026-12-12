@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Multi-stage production build for Veyra Axum server (matches Orbit docker/ layout)
 
 FROM rust:1-bookworm AS builder
@@ -28,7 +29,7 @@ RUN apt-get update \
 WORKDIR /srv/veyra
 COPY --from=builder /usr/local/bin/veyra-built /usr/local/bin/veyra
 RUN install -d -o circleit -g circleit -m 755 /data \
-    && chown -R circleit:circleit /srv/veyra
+    && chown circleit:circleit /srv/veyra
 
 USER circleit
 ENV HOME=/home/circleit \
