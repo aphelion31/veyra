@@ -447,6 +447,7 @@
   </section>
 </div>
 
+<script src="assets/vendor/inkfolk.min.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 let lastLocate = {}, lastCit = {}, lastField = '', lastStats = {}, lastMetrics = '', activeTab = 'locate';
@@ -574,6 +575,18 @@ async function loadTokens() {
   });
 }
 
+const portraitCache = new Map();
+// Inkfolk portrait for a user without a photo. Seed: name, or email when there is no name. Generated locally.
+function portraitUri(name, email) {
+  const seed = String(name || email || '').trim().toLowerCase().slice(0, 128);
+  if (!seed || !window.inkfolk) return '';
+  if (!portraitCache.has(seed)) {
+    if (portraitCache.size >= 500) portraitCache.clear();
+    portraitCache.set(seed, window.inkfolk.createAvatarDataUri({ style: 'folk', seed, size: 96, motion: false }));
+  }
+  return portraitCache.get(seed);
+}
+
 async function loadUsers() {
   const body = $('usersBody');
   const res = await fetch('/api/users', { credentials: 'include', cache: 'no-store' });
@@ -590,7 +603,7 @@ async function loadUsers() {
   body.innerHTML = '';
   list.forEach((u) => {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td><div><strong>${escHtml(u.name)}</strong></div><div class="mono" style="color:var(--muted)">${escHtml(u.email)}</div></td><td><span class="flag ${u.role === 'admin' ? 'info' : ''}">${escHtml(u.role)}</span></td><td></td><td></td><td></td>`;
+    tr.innerHTML = `<td><div style="display:flex;align-items:center;gap:10px"><span class="u-portrait" style="width:28px;height:28px;flex:none;border-radius:50%;overflow:hidden;display:inline-block"></span><div><div><strong>${escHtml(u.name)}</strong></div><div class="mono" style="color:var(--muted)">${escHtml(u.email)}</div></div></div></td><td><span class="flag ${u.role === 'admin' ? 'info' : ''}">${escHtml(u.role)}</span></td><td></td><td></td><td></td>`;
 
     const tokBtn = document.createElement('button');
     tokBtn.type = 'button';
@@ -607,6 +620,17 @@ async function loadUsers() {
       loadUsers();
     });
     tr.children[2].appendChild(tokBtn);
+
+    const uri = portraitUri(u.name, u.email);
+    if (uri) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.width = 28;
+      img.height = 28;
+      img.style.cssText = 'width:100%;height:100%;object-fit:cover';
+      img.src = uri;
+      tr.querySelector('.u-portrait').appendChild(img);
+    }
 
     const actBtn = document.createElement('button');
     actBtn.type = 'button';

@@ -90,6 +90,7 @@ const UI_HTML: &str = include_str!("ui.html");
 const LOGIN_HTML: &str = include_str!("login.html");
 const MARK_SVG: &str = include_str!("../assets/brand/veyra-mark.svg");
 const FAVICON_ICO: &[u8] = include_bytes!("../assets/brand/favicon.ico");
+const INKFOLK_JS: &str = include_str!("../assets/vendor/inkfolk.min.js");
 static HDR_SOURCE: HeaderName = HeaderName::from_static("x-veyra-source");
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -116,6 +117,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/favicon.svg", get(brand_svg))
         .route("/brand/mark.svg", get(brand_svg))
         .route("/favicon.ico", get(favicon_ico))
+        .route("/assets/vendor/inkfolk.min.js", get(inkfolk_js))
         .route("/api/lookup", get(iplocate_self).post(iplocate_bulk))
         .route("/api/lookup/", get(iplocate_self))
         .route("/api/lookup/{ip}", get(iplocate_single))
@@ -222,6 +224,7 @@ async fn auth_middleware(
             | "/favicon.svg"
             | "/favicon.ico"
             | "/brand/mark.svg"
+            | "/assets/vendor/inkfolk.min.js"
     ) {
         return next.run(req).await;
     }
@@ -881,6 +884,24 @@ async fn favicon_ico() -> Response {
             HeaderValue::from_static("image/x-icon"),
         )],
         FAVICON_ICO,
+    )
+        .into_response()
+}
+
+async fn inkfolk_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+        ],
+        INKFOLK_JS,
     )
         .into_response()
 }
