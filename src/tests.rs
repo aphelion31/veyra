@@ -1774,6 +1774,15 @@ fn ui_header_omits_redundant_orbit_back_button() {
     assert!(!html.contains("← Orbit"));
 }
 
+#[test]
+fn ui_loads_vendored_inkfolk_by_relative_url() {
+    // Relative so it resolves under Orbit's /tools/veyra/ prefix as well as at the root.
+    let html = include_str!("ui.html");
+    assert!(html.contains(r#"<script src="assets/vendor/inkfolk.min.js"></script>"#));
+    assert!(!html.contains("ink-folk.vercel.app"));
+    assert!(include_str!("../assets/vendor/inkfolk.min.js").contains("createAvatarDataUri"));
+}
+
 #[tokio::test]
 async fn rdap_follows_referral_past_stub_ranks_abuse_email_and_extracts_org() {
     let apnic_router = Router::new().route(
